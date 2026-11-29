@@ -5,12 +5,13 @@ import PricingPageContent from "@/app/(dashboard)/dashboard/pricing/page";
 export const metadata: Metadata = {
   title: "Pricing & Enterprise Plans",
   description:
-    "Transparent pricing for high-scale teams. Starts free with 5,000 clicks/mo. Pro at $9/mo and Business at $29/mo with custom branded domains and edge routing.",
+    "Transparent pricing for high-scale teams. Starter is free with 10,000 clicks/mo and 3 custom domains. Pro at $15/mo (150k clicks, 6 domains), Business at $49/mo (500k clicks, 15 domains), and Enterprise at $199/mo unlimited.",
   keywords: [
     "raccourccisseur de lien",
     "raccourcisseur de lien",
     "link shorter",
     "link shortener",
+    "free custom domain url shortener",
     "path lock",
     "pathlock",
     "verrouillage de chemin",
@@ -22,12 +23,12 @@ export const metadata: Metadata = {
     canonical: "/pricing",
   },
   openGraph: {
-    title: "LShorter Pricing — Flexible Plans for Developers and Teams",
+    title: "LShorter Pricing — 3 Free Custom Domains & Transparent Edge Plans",
     description:
-      "Choose the right plan for high-scale link infrastructure. Custom domains, geo-routing, and SLA available.",
+      "Start free with 10,000 clicks/mo and 3 custom domains. Scale to Pro ($15/mo), Business ($49/mo), or Enterprise ($199/mo) with geo-routing, PathLock™, pixels, and SLA.",
     url: "/pricing",
     images: [
-      "/api/og?title=Pricing+%26+Plans&desc=Transparent+plans+for+teams+scaling+edge+links",
+      "/banners/og.png?title=Pricing+%26+Plans&desc=3+Free+Custom+Domains+%26+10k+Clicks%2Fmo+on+Starter",
     ],
   },
 };

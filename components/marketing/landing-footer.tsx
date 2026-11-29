@@ -85,11 +85,27 @@ export const LandingFooter = React.memo(function LandingFooter() {
           label: tr("Full Documentation Hub", "Centre de documentation complet"),
           href: "/docs",
         },
+        {
+          label: tr("LLMs & AI Reference (llms.txt)", "Référence IA (llms.txt)"),
+          href: "/llms.txt",
+        },
       ],
     },
     {
-      title: tr("Legal & Trust", "Légal & confiance"),
+      title: tr("Comparisons & Legal", "Comparatifs & légal"),
       links: [
+        {
+          label: "LShorter vs Bitly",
+          href: "/alternatives/bitly",
+        },
+        {
+          label: "LShorter vs Dub.co",
+          href: "/alternatives/dub",
+        },
+        {
+          label: "LShorter vs Rebrandly",
+          href: "/alternatives/rebrandly",
+        },
         {
           label: tr("Privacy Policy (GDPR)", "Politique de confidentialité (RGPD)"),
           href: "/privacy",
@@ -101,10 +117,6 @@ export const LandingFooter = React.memo(function LandingFooter() {
         {
           label: tr("No-Refund Policy", "Politique de non-remboursement"),
           href: "/refund",
-        },
-        {
-          label: tr("Dashboard Overview", "Aperçu du tableau de bord"),
-          href: "/dashboard",
         },
       ],
     },

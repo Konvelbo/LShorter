@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { getAllDocFeatures } from "@/lib/docs-data";
+import { COMPETITOR_COMPARISONS } from "@/lib/alternatives-data";
 import { getSiteUrl } from "@/lib/site-url";
 
 export const dynamic = "force-dynamic";
@@ -12,10 +13,18 @@ export async function GET() {
     { url: `${baseUrl}/`, lastmod: today, changefreq: "daily", priority: "1.0" },
     { url: `${baseUrl}/pricing`, lastmod: today, changefreq: "weekly", priority: "0.9" },
     { url: `${baseUrl}/docs`, lastmod: today, changefreq: "weekly", priority: "0.9" },
+    { url: `${baseUrl}/alternatives`, lastmod: today, changefreq: "weekly", priority: "0.85" },
     { url: `${baseUrl}/terms`, lastmod: "2026-10-08", changefreq: "monthly", priority: "0.4" },
     { url: `${baseUrl}/privacy`, lastmod: "2026-10-08", changefreq: "monthly", priority: "0.4" },
     { url: `${baseUrl}/refund`, lastmod: "2026-10-08", changefreq: "monthly", priority: "0.4" },
   ];
+
+  const comparisonPages = COMPETITOR_COMPARISONS.map((c) => ({
+    url: `${baseUrl}/alternatives/${c.slug}`,
+    lastmod: today,
+    changefreq: "weekly",
+    priority: "0.85",
+  }));
 
   const docFeatures = getAllDocFeatures();
   const docPages = docFeatures.map((doc) => ({
@@ -25,7 +34,7 @@ export async function GET() {
     priority: "0.8",
   }));
 
-  const allPages = [...staticPages, ...docPages];
+  const allPages = [...staticPages, ...comparisonPages, ...docPages];
 
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <?xml-stylesheet type="text/xsl" href="${baseUrl}/sitemap.xsl"?>

@@ -127,7 +127,7 @@ const nextConfig: NextConfig = {
         ],
       },
       {
-        source: "/:path(dashboard|login|register|checkout|onboarding|settings|reset-password|pricing|terms|privacy|refund|docs|showcase)(/.*)?",
+        source: "/:path(dashboard|login|register|checkout|onboarding|settings|reset-password|pricing|terms|privacy|refund|docs|alternatives|showcase)(/.*)?",
         headers: [
           {
             key: "Referrer-Policy",
@@ -350,7 +350,7 @@ const nextConfig: NextConfig = {
       fallback: [
         {
           source:
-            "/:slug((?!(?:api|_next|r|login|register|dashboard|onboarding|docs|checkout|refund|showcase|video-preview|pathlock-preview|videos|terms|privacy|pricing|blog|reset-password|screenshots|images|doc|audio|emojis|uploads|banners|\\.well-known|favicon\\.ico|favicon\\.svg|robots\\.txt|sitemap\\.xml|sitemap_index\\.xml|site\\.webmanifest)(?:$|/)).*)",
+            "/:slug((?!(?:api|_next|r|login|register|dashboard|onboarding|docs|alternatives|checkout|refund|showcase|video-preview|pathlock-preview|videos|terms|privacy|pricing|blog|reset-password|screenshots|images|doc|audio|emojis|uploads|banners|\\.well-known|favicon\\.ico|favicon\\.svg|robots\\.txt|sitemap\\.xml|sitemap_index\\.xml|llms\\.txt|llms-full\\.txt|site\\.webmanifest)(?:$|/)).*)",
           destination: "/r/:slug",
         },
       ],

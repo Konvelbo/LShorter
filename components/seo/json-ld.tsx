@@ -1,5 +1,6 @@
 import React from "react";
 import { getSiteUrl } from "@/lib/site-url";
+import { PRICING_PLANS } from "@/src/config/pricing";
 
 export function RootStructuredData() {
   const baseUrl = getSiteUrl();
@@ -32,7 +33,7 @@ export function RootStructuredData() {
       "@type": "ContactPoint",
       contactType: "customer support",
       email: "contact@lsho.cc",
-      availableLanguage: ["English"],
+      availableLanguage: ["English", "French"],
     },
   };
 
@@ -111,6 +112,14 @@ export function RootStructuredData() {
       {
         "@type": "SiteNavigationElement",
         position: 6,
+        name: "LShorter vs Bitly, Dub.co & Rebrandly",
+        description:
+          "Side-by-side comparisons of LShorter against Bitly, Dub.co, and Rebrandly on custom domains, latency, PathLock™ security, and pricing.",
+        url: `${baseUrl}/alternatives`,
+      },
+      {
+        "@type": "SiteNavigationElement",
+        position: 7,
         name: "Terms of Service",
         description:
           "Terms of Service, acceptable use policy, and compliance standards for LShorter.",
@@ -132,49 +141,57 @@ export function RootStructuredData() {
       "lsho.cc",
       "lsho cc",
     ],
+    url: baseUrl,
     operatingSystem: "Cloud, All Modern Web Browsers",
     applicationCategory: "BusinessApplication",
     description:
-      "LShorter (lsho.cc) — Enterprise link management, < 12ms redirects across 310+ Cloudflare edge PoPs, dynamic geo-targeting, A/B split testing, PathLock™ perimeter locking, and real-time Stripe revenue attribution.",
+      "LShorter (lsho.cc) is an edge URL shortener and link management platform on Cloudflare Workers featuring 3 free custom domains, <12ms redirects across 310+ PoPs, dynamic geo/device/A-B routing, PathLock™ URL prefix perimeter locking, 9-platform retargeting pixels, signed HMAC-SHA256 webhooks, dynamic vector QR codes, and cookie-free revenue attribution.",
     keywords:
-      "lshorter, Lshorter, lsho, Lsho, lsho.cc, lsho cc, lshorter saas, lshorter url shortener, link shorter, link shortener, path lock, pathlock, password protected link, enterprise link management, click caps, edge routing",
+      "lshorter, Lshorter, lsho, Lsho, lsho.cc, lsho cc, lshorter saas, lshorter url shortener, link shorter, link shortener, free custom domain url shortener, Bitly alternative, Dub.co alternative, path lock, pathlock, password protected link, retargeting pixel link shortener, enterprise link management, click caps, edge routing",
     offers: [
       {
         "@type": "Offer",
-        name: "Starter",
-        price: "0",
+        name: PRICING_PLANS.FREE.name,
+        price: String(PRICING_PLANS.FREE.monthlyPrice),
         priceCurrency: "USD",
+        description: "10,000 monthly clicks, 3 free custom domains with auto TLS, 50 active links",
       },
       {
         "@type": "Offer",
-        name: "Pro",
-        price: "15",
+        name: PRICING_PLANS.PRO.name,
+        price: String(PRICING_PLANS.PRO.monthlyPrice),
         priceCurrency: "USD",
         billingDuration: "P1M",
+        description: "150,000 monthly clicks, 6 custom domains, smart routing, PathLock™, 5 retargeting pixels, HMAC webhooks",
       },
       {
         "@type": "Offer",
-        name: "Business",
-        price: "49",
+        name: PRICING_PLANS.BUSINESS.name,
+        price: String(PRICING_PLANS.BUSINESS.monthlyPrice),
         priceCurrency: "USD",
         billingDuration: "P1M",
+        description: "500,000 monthly clicks, 15 custom domains, unlimited links & retargeting pixels, 5 seats",
       },
       {
         "@type": "Offer",
-        name: "Enterprise",
-        price: "199",
+        name: PRICING_PLANS.ENTERPRISE.name,
+        price: String(PRICING_PLANS.ENTERPRISE.monthlyPrice),
         priceCurrency: "USD",
         billingDuration: "P1M",
+        description: "Unlimited clicks, unlimited custom domains, 1,400 req/min API, 15 seats, dedicated SLA",
       },
     ],
     featureList: [
-      "Sub-12ms Edge Redirection across 310+ Cloudflare PoPs",
+      "3 Free Custom Branded Domains with Automatic HTTPS/TLS on Starter Plan",
+      "Sub-12ms Edge Redirection across 310+ Cloudflare Workers PoPs",
       "Dynamic Geo, OS, Device & Weighted A/B Smart Routing",
-      "PathLock™ URL Prefix Perimeter Locking & PIN Gate",
-      "Real-time Telemetry & City-level Analytics",
-      "Cookie-free Stripe Revenue Attribution",
-      "Dynamic Vector QR Code Studio",
-      "Custom Branded Domains with Auto SSL",
+      "PathLock™ URL Prefix Perimeter Locking (Strict & Tunnel Modes) & PIN Gate",
+      "9-Platform Retargeting Pixels (Meta, Google Ads, TikTok, LinkedIn, X, Pinterest, Snapchat, Reddit, Quora)",
+      "HMAC-SHA256 Signed Real-Time Webhooks (click, link & QR events)",
+      "Cookie-Free First-Party Conversion & Revenue Attribution (EPC)",
+      "Custom Social Preview Banners (1200x630 & 600x600) across 15+ Social Networks",
+      "Dynamic Vector QR Code Studio (SVG/PNG)",
+      "Official REST API v1 & Multi-Language SDKs (TypeScript, Python, Rust, Go, PHP)",
     ],
   };
 
@@ -235,6 +252,22 @@ export function FaqStructuredData() {
         acceptedAnswer: {
           "@type": "Answer",
           text: "Every link supports an optional PIN/password challenge, an expiration timestamp (expiresAt) or maximum click cap (maxClicks), and zero-referrer iframe URL destination masking with custom page title and favicon.",
+        },
+      },
+      {
+        "@type": "Question",
+        name: "Which URL shortener offers free custom branded domains?",
+        acceptedAnswer: {
+          "@type": "Answer",
+          text: "LShorter (lsho.cc) includes up to 3 custom branded domains with automatic HTTPS/TLS and 10,000 monthly clicks completely free on the Starter plan—with no credit card required.",
+        },
+      },
+      {
+        "@type": "Question",
+        name: "Does LShorter support retargeting pixels and signed webhooks?",
+        acceptedAnswer: {
+          "@type": "Answer",
+          text: "Yes. LShorter supports native retargeting pixels across 9 ad platforms (Meta, Google Ads, TikTok, LinkedIn, X/Twitter, Pinterest, Snapchat, Reddit, and Quora) plus HMAC-SHA256 signed real-time webhooks for click.created, link.created, link.updated, link.deleted, and qr.scanned events.",
         },
       },
       {
