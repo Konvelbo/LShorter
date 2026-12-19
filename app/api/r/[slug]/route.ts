@@ -2,11 +2,16 @@ import { NextResponse } from "next/server";
 import {
   trackClickAsync,
   evaluateTargetUrl,
-  detectVisitorGeoAsync,
   fetchWorkerLink,
 } from "@/lib/redirect-engine";
 import { checkRateLimit } from "@/lib/security-utils";
 import { parseBody, parseParams, slugParamsSchema, linkUnlockBodySchema } from "@/lib/api-schemas";
+import {
+  createPathLockGateCookieHeader,
+  createPathLockGateToken,
+  timingSafePasswordEqual,
+} from "@/lib/pathlock-proxy";
+import { WORKER_URL, FRONTEND_SECRET } from "@/lib/backend-config";
 
 async function resolveLinkData(slug: string, req: Request) {
   const linkObj = await fetchWorkerLink(slug);
@@ -31,6 +36,9 @@ async function resolveLinkData(slug: string, req: Request) {
   const pathLockPrefix = linkObj.path_lock_prefix || linkObj.pathLockPrefix || "";
   const pathLockMessage = linkObj.path_lock_message || linkObj.pathLockMessage || "";
   const pathLockPassword = linkObj.path_lock_password || linkObj.pathLockPassword || "";
+  const pathLockAction = linkObj.path_lock_action || (linkObj as any).pathLockAction || "block";
+  const pathLockFallbackPath =
+    linkObj.path_lock_fallback_path || (linkObj as any).pathLockFallbackPath || "";
 
   const expTime = linkObj.expires_at || linkObj.expiresAt;
   const isExpired = Boolean(expTime && new Date(expTime).getTime() <= Date.now());
@@ -48,6 +56,8 @@ async function resolveLinkData(slug: string, req: Request) {
     pathLockPrefix,
     pathLockMessage,
     pathLockPassword,
+    pathLockAction,
+    pathLockFallbackPath,
     metaTitle,
     targetUrl: evaluatedTargetUrl,
     isActive,
@@ -122,9 +132,9 @@ export async function POST(
     const { data: body, error: bodyError } = await parseBody(req, linkUnlockBodySchema);
     if (bodyError) return bodyError;
     const providedPassword = (body?.password || "").trim();
-    const requiredPassword = (link.password || link.pathLockPassword || "").trim();
+    const requiredPassword = (link.password || "").trim();
 
-    if (requiredPassword) {
+    if (link.isPasswordProtected || requiredPassword) {
       const clientIp =
         req.headers.get("cf-connecting-ip") ||
         req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
@@ -187,25 +197,67 @@ export async function POST(
       );
     }
 
-    if (!requiredPassword || providedPassword === requiredPassword) {
-      // Détection géolocalisation authentique (zéro mock/hardcode)
-      const geo = await detectVisitorGeoAsync(req).catch(() => undefined);
-      // Enregistrement direct du clic dans Cloudflare D1
-      await trackClickAsync(req, slug, link as any, geo, link.targetUrl).catch(() => {});
+    let passwordAccepted = false;
+    if (!link.isPasswordProtected && !requiredPassword) {
+      passwordAccepted = true;
+    } else if (requiredPassword) {
+      passwordAccepted = timingSafePasswordEqual(providedPassword, requiredPassword);
+    } else if (providedPassword) {
+      // Legacy hashed-only link fallback: verify authoritatively via Cloudflare Worker
+      const verifyRes = await fetch(
+        `${WORKER_URL}/api/v1/links/${encodeURIComponent(link.id || slug)}/verify-password`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Frontend-Secret": FRONTEND_SECRET,
+            Authorization: `Bearer ${FRONTEND_SECRET}`,
+          },
+          body: JSON.stringify({ password: providedPassword }),
+          signal: AbortSignal.timeout(5000),
+        },
+      ).catch(() => null);
+      passwordAccepted = Boolean(verifyRes && verifyRes.ok);
+    }
+
+    if (passwordAccepted) {
+      // Enregistrement asynchrone du clic + géo dans Cloudflare D1 (sans bloquer la réponse)
+      void trackClickAsync(req, slug, link as any, undefined, link.targetUrl).catch(() => {});
 
       const isIsolated = Boolean(
         link.isCloaked || (link.pathLockMode && link.pathLockMode !== "off"),
       );
 
-      return NextResponse.json({
+      const gateToken = isIsolated ? createPathLockGateToken(slug) : null;
+      const res = NextResponse.json({
         success: true,
         targetUrl: link.targetUrl,
         isCloaked: isIsolated,
         pathLockMode: link.pathLockMode,
         pathLockPrefix: link.pathLockPrefix,
         pathLockMessage: link.pathLockMessage,
+        pathLockAction: link.pathLockAction,
+        pathLockFallbackPath: link.pathLockFallbackPath,
+        hasUnlockPassword: Boolean(link.pathLockPassword),
+        gateToken: gateToken || undefined,
         metaTitle: link.metaTitle,
       });
+
+      if (isIsolated) {
+        try {
+          const reqUrl = new URL(req.url);
+          const gateCookie = createPathLockGateCookieHeader(
+            slug,
+            reqUrl,
+            req.headers.get("x-forwarded-proto"),
+          );
+          if (gateCookie) {
+            res.headers.append("Set-Cookie", gateCookie);
+          }
+        } catch {}
+      }
+
+      return res;
     }
 
     return NextResponse.json(

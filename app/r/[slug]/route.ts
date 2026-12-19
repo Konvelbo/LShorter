@@ -19,6 +19,7 @@ import {
   shouldTrackClick,
   trackClickAsync,
 } from "@/lib/redirect-engine";
+import { warmPathLockProxyHtml } from "@/lib/pathlock-prefetch";
 
 export const dynamic = "force-dynamic";
 
@@ -261,14 +262,13 @@ export async function GET(
     }
 
     // ─── 2. REAL VISITOR / HUMAN PATH (INSTANT HTTP 307 REDIRECT) ───
-    const geo = await detectVisitorGeoAsync(req).catch(() => ({
-      countryCode: "XX",
-      city: "",
-      rawIp: "127.0.0.1",
-    }));
-    const visitor = parseVisitorDetails(req, geo);
+    const visitorIp =
+      req.headers.get("cf-connecting-ip") ||
+      req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+      req.headers.get("x-real-ip") ||
+      "127.0.0.1";
 
-    // Fetch link metadata
+    // Fetch link metadata FIRST (never block PathLock or non-geo redirects on external GeoIP lookups!)
     const link = await fetchWorkerLink(slug);
     if (!link || (!link.target_url && !link.targetUrl)) {
       const isSearchEngineBot =
@@ -301,9 +301,51 @@ export async function GET(
         markLinkExpiredAsync(link.id || slug, link);
       }
 
-      const isPathLocked = Boolean((link.path_lock_mode && link.path_lock_mode !== "off") || (link.pathLockMode && link.pathLockMode !== "off"));
-      if ((link.is_cloaked || link.isCloaked || isPathLocked) && shouldTrackClick(visitor.ip, slug, isPrefetch)) {
-        trackClickAsync(req, slug, link, geo);
+      const pathLockMode = String(link.path_lock_mode || link.pathLockMode || "off")
+        .trim()
+        .toLowerCase();
+      const isPathLocked = pathLockMode !== "off";
+      const hasPassword = Boolean(
+        link.password ||
+          link.is_password_protected ||
+          (link as any).isPasswordProtected ||
+          (link as any).has_password ||
+          (link as any).hasPassword,
+      );
+
+      if ((link.is_cloaked || link.isCloaked || isPathLocked) && !hasPassword) {
+        if (shouldTrackClick(visitorIp, slug, isPrefetch)) {
+          // GeoIP is resolved asynchronously inside trackClickAsync without delaying the redirect
+          void trackClickAsync(req, slug, link).catch(() => {});
+        }
+        // Start upstream target HTML fetch & rewrite at T=0ms (overlaps /view SSR + iframe mount)
+        if (!isPrefetch && isPathLocked && protection.url.endsWith("/view")) {
+          const rawTarget = String(link.target_url || link.targetUrl || "").trim();
+          const normalizedTarget =
+            rawTarget.startsWith("http://") || rawTarget.startsWith("https://")
+              ? rawTarget
+              : `https://${rawTarget}`;
+          warmPathLockProxyHtml({
+            config: {
+              slug: link.slug || slug,
+              targetUrl: normalizedTarget,
+              domainName: link.domain || link.domain_name || link.domainName || "lsho.cc",
+              pathLockMode,
+              pathLockPrefix: link.path_lock_prefix || link.pathLockPrefix || "",
+              pathLockMessage: link.path_lock_message || link.pathLockMessage || "",
+              pathLockPassword: "",
+              pathLockAction: link.path_lock_action || (link as any).pathLockAction || "block",
+              pathLockFallbackPath:
+                link.path_lock_fallback_path || (link as any).pathLockFallbackPath || "",
+              hasGatePassword: false,
+            },
+            viewerOrigin: url.origin,
+            isUnlocked: false,
+            userAgent,
+            acceptLanguage: req.headers.get("accept-language"),
+            forwardedProto: req.headers.get("x-forwarded-proto"),
+          });
+        }
       }
 
       const protRedirect = NextResponse.redirect(new URL(protection.url, req.url), protection.status as any);
@@ -312,6 +354,40 @@ export async function GET(
     }
 
     // ─── 4. DYNAMIC ROUTING & A/B TESTING RESOLUTION ───
+    // Only await external GeoIP lookup synchronously when the link actually uses geo or routing rules
+    const hasGeoOrRoutingRules = Boolean(
+      (link.geo_targeting &&
+        typeof link.geo_targeting === "object" &&
+        Object.keys(link.geo_targeting).length > 0) ||
+        (link.geoTargeting &&
+          typeof link.geoTargeting === "object" &&
+          Object.keys(link.geoTargeting).length > 0) ||
+        (Array.isArray(link.routing_rules) && link.routing_rules.length > 0) ||
+        (Array.isArray(link.routingRules) && link.routingRules.length > 0) ||
+        (typeof link.routing_rules === "string" && link.routing_rules.trim().length > 2) ||
+        (typeof link.geo_targeting === "string" && link.geo_targeting.trim().length > 2),
+    );
+
+    const geo = hasGeoOrRoutingRules
+      ? await detectVisitorGeoAsync(req).catch(() => ({
+          countryCode: "XX",
+          city: "",
+          rawIp: visitorIp,
+        }))
+      : {
+          countryCode: (
+            req.headers.get("cf-ipcountry") ||
+            req.headers.get("x-vercel-ip-country") ||
+            "XX"
+          ).toUpperCase(),
+          city:
+            req.headers.get("cf-ipcity") ||
+            req.headers.get("x-vercel-ip-city") ||
+            "",
+          rawIp: visitorIp,
+        };
+    const visitor = parseVisitorDetails(req, geo);
+
     const baseTarget = link.target_url || link.targetUrl || "/";
     const abTarget = resolveAbTargetUrl(link, baseTarget);
     const ruleTarget = evaluateRoutingRules(link, visitor);
@@ -323,7 +399,9 @@ export async function GET(
 
     // Track click telemetry in background
     if (shouldTrackClick(visitor.ip, slug, isPrefetch)) {
-      trackClickAsync(req, slug, link, geo, finalUrl);
+      void trackClickAsync(req, slug, link, hasGeoOrRoutingRules ? geo : undefined, finalUrl).catch(
+        () => {},
+      );
     }
 
     const shouldHideReferrer = Boolean(link.hide_referrer || link.hideReferrer);

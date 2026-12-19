@@ -22,8 +22,44 @@ export interface PathLockPathCheckOptions {
 }
 
 /**
+ * Safely decodes percent-encoded path characters (up to 3 passes to defeat double-encoding)
+ * and resolves POSIX dot-segments (`.` / `..`) + backslashes so URL-encoded bypasses
+ * like `/%74hemes` or `/allowed/%2e%2e/admin` can never evade PathLock checks.
+ */
+function decodeAndResolvePathSegments(rawPath: string): string {
+  let decoded = rawPath;
+  for (let i = 0; i < 3; i++) {
+    try {
+      const next = decodeURIComponent(decoded);
+      if (next === decoded) break;
+      decoded = next;
+    } catch {
+      // Decode individual valid %XX octets even if a malformed % sequence is present
+      const partial = decoded.replace(/%([0-9a-fA-F]{2})/g, (_m, hex) => {
+        const code = parseInt(hex, 16);
+        return code >= 0x20 && code !== 0x7f ? String.fromCharCode(code) : _m;
+      });
+      if (partial === decoded) break;
+      decoded = partial;
+    }
+  }
+
+  const normalizedSlashes = decoded.replace(/\\/g, "/").replace(/\/{2,}/g, "/");
+  const stack: string[] = [];
+  for (const seg of normalizedSlashes.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      stack.pop();
+      continue;
+    }
+    stack.push(seg);
+  }
+  return stack.join("/").toLowerCase();
+}
+
+/**
  * Normalizes a candidate URL or path into a canonical lowercase relative path segment
- * without scheme/host, query parameters, hash fragments, or leading/trailing slashes.
+ * without scheme/host, query parameters, hash fragments, dot-segments, or leading/trailing slashes.
  */
 export function normalizePathLockAttempt(rawPathOrUrl: string): string {
   const trimmed = String(rawPathOrUrl || "").trim();
@@ -40,11 +76,7 @@ export function normalizePathLockAttempt(rawPathOrUrl: string): string {
   }
 
   pathPart = pathPart.split(/[?#]/)[0] || "";
-  return pathPart
-    .replace(/\/{2,}/g, "/")
-    .replace(/^\/+/, "")
-    .replace(/\/+$/, "")
-    .toLowerCase();
+  return decodeAndResolvePathSegments(pathPart);
 }
 
 /**
@@ -457,4 +489,40 @@ export function resolveSafePathLockFallbackUrl(opts: {
 
   // 3. No allowed route exists (e.g. blacklist blocking "/") -> degrade safely to block gate
   return { enabled: false, fallbackUrl: null, fallbackPath: null };
+}
+
+/**
+ * Resolves the dedicated cross-origin sandbox origin used to isolate PathLock proxied iframes
+ * from LShorter's main authenticated origin (protecting session cookies and parent DOM).
+ * - In production: uses `NEXT_PUBLIC_PATHLOCK_SANDBOX_ORIGIN` (e.g. `https://view.lsho.cc`) when configured.
+ * - In local dev (`localhost`): automatically isolates on `view.localhost:<port>` (same-site, cross-origin).
+ * - Otherwise falls back to `currentOrigin` (protected by middleware defense-in-depth).
+ */
+export function getPathLockSandboxOrigin(currentOrigin?: string | null): string {
+  const envSandbox = (process.env.NEXT_PUBLIC_PATHLOCK_SANDBOX_ORIGIN || "")
+    .trim()
+    .replace(/\/+$/, "");
+
+  if (envSandbox) {
+    try {
+      const parsed = new URL(envSandbox);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.origin;
+      }
+    } catch {}
+  }
+
+  const rawCurrent = String(currentOrigin || "").trim();
+  if (!rawCurrent) return "";
+
+  try {
+    const parsed = new URL(rawCurrent);
+    const host = parsed.hostname.toLowerCase();
+    if (host === "localhost") {
+      return `${parsed.protocol}//view.localhost${parsed.port ? `:${parsed.port}` : ""}`;
+    }
+    return parsed.origin;
+  } catch {
+    return "";
+  }
 }

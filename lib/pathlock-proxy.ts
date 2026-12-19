@@ -1,17 +1,22 @@
 import crypto from "crypto";
+import dns from "dns/promises";
 import { isSafeHttpUrl } from "@/lib/security-utils";
 import { fetchWorkerLink } from "@/lib/redirect-engine/worker-client";
 import { parsePathLockRoutes } from "@/lib/pathlock-routes";
 
+import { getSiteUrl } from "@/lib/site-url";
+
 export interface PathLockProxyConfig {
   slug: string;
   targetUrl: string;
+  domainName?: string;
   pathLockMode: "off" | "strict" | "funnel" | string;
   pathLockPrefix: string;
   pathLockMessage: string;
   pathLockPassword: string;
   pathLockAction?: "block" | "fallback" | string;
   pathLockFallbackPath?: string;
+  hasGatePassword?: boolean;
 }
 
 export interface UpstreamRestrictionInfo {
@@ -110,8 +115,82 @@ export function isSameSiteOrAllowedHost(
 }
 
 /**
+ * Checks whether a resolved IPv4 or IPv6 address belongs to a private, loopback,
+ * link-local, multicast, or cloud metadata range (defeats DNS rebinding / nip.io SSRF).
+ */
+function isPrivateResolvedIp(ip: string): boolean {
+  const clean = (ip || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!clean) return true;
+  if (clean.includes(":")) {
+    if (
+      clean === "::" ||
+      clean === "::1" ||
+      /^fe[89ab][0-9a-f]*:/i.test(clean) ||
+      /^f[cd][0-9a-f]*:/i.test(clean) ||
+      /^ff[0-9a-f]*:/i.test(clean)
+    ) {
+      return true;
+    }
+    if (clean.startsWith("::ffff:")) {
+      return isPrivateResolvedIp(clean.slice(7));
+    }
+    return false;
+  }
+  return (
+    clean === "169.254.169.254" ||
+    /^169\.254\.\d{1,3}\.\d{1,3}$/.test(clean) ||
+    clean === "100.100.100.200" ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean) ||
+    /^0\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean) ||
+    /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean) ||
+    /^192\.168\.\d{1,3}\.\d{1,3}$/.test(clean) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(clean) ||
+    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/.test(clean)
+  );
+}
+
+const dnsSafetyCache = new Map<string, { safe: boolean; expiresAt: number }>();
+
+async function verifyHostnameDnsSafety(hostname: string, configuredTargetUrl?: string): Promise<boolean> {
+  const host = (hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return false;
+
+  if (process.env.NODE_ENV === "development" && configuredTargetUrl) {
+    try {
+      const cfgHost = new URL(configuredTargetUrl).hostname.toLowerCase();
+      if (host === cfgHost && (host === "127.0.0.1" || host === "localhost" || host === "::1")) {
+        return true;
+      }
+    } catch {}
+  }
+
+  // Raw IP literals are checked synchronously without DNS lookup
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(":")) {
+    return !isPrivateResolvedIp(host);
+  }
+
+  const cached = dnsSafetyCache.get(host);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.safe;
+  }
+
+  try {
+    const records = await dns.lookup(host, { all: true });
+    const safe = Array.isArray(records) && records.length > 0 && records.every((r) => !isPrivateResolvedIp(r.address));
+    if (dnsSafetyCache.size > 500) {
+      const oldest = dnsSafetyCache.keys().next().value;
+      if (oldest !== undefined) dnsSafetyCache.delete(oldest);
+    }
+    dnsSafetyCache.set(host, { safe, expiresAt: Date.now() + 60_000 });
+    return safe;
+  } catch {
+    return true; // Let fetch handle transient NXDOMAIN cleanly
+  }
+}
+
+/**
  * Performs an HTTP fetch with manual redirect hopping, verifying every redirect
- * target against SSRF and (optionally) same-site host allowlists before connecting.
+ * target against SSRF (both string and resolved DNS IPs) and same-site host allowlists before connecting.
  */
 export async function safeUpstreamFetch(
   initialUrl: string,
@@ -128,6 +207,10 @@ export async function safeUpstreamFetch(
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
     if (!isSafeProxyTargetUrl(currentUrl, configuredTargetUrl)) {
+      throw new Error("SSRF_BLOCKED");
+    }
+    const parsedCurrent = new URL(currentUrl);
+    if (!(await verifyHostnameDnsSafety(parsedCurrent.hostname, configuredTargetUrl))) {
       throw new Error("SSRF_BLOCKED");
     }
     if (allowedHosts && !isSameSiteOrAllowedHost(currentUrl, allowedHosts)) {
@@ -211,10 +294,15 @@ export interface PathLockSignedContext {
   slug: string;
   targetUrl: string;
   hosts: string[];
+  pathLockMode?: string;
+  pathLockPrefix?: string;
+  hasGatePassword?: boolean;
   exp: number;
 }
 
 const PATHLOCK_CTX_COOKIE = "lsh_pl_ctx";
+const PATHLOCK_UNLOCK_COOKIE = "lsh_pl_unlock";
+const PATHLOCK_GATE_COOKIE = "lsh_pl_gate";
 
 function getProxySigningSecret(): string {
   return (
@@ -223,6 +311,229 @@ function getProxySigningSecret(): string {
     process.env.NEXTAUTH_SECRET ||
     ""
   ).trim();
+}
+
+/**
+ * Constant-time string comparison via SHA-256 digests so password length is never leaked.
+ */
+export function timingSafePasswordEqual(a: string, b: string): boolean {
+  const hashA = crypto.createHash("sha256").update(String(a)).digest();
+  const hashB = crypto.createHash("sha256").update(String(b)).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function signScopedToken(purpose: "unlock" | "gate", slug: string, ttlMs: number): string | null {
+  const secret = getProxySigningSecret();
+  if (!secret || !slug) return null;
+  const payload = {
+    p: purpose,
+    s: slug.toLowerCase(),
+    exp: Date.now() + ttlMs,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sig = crypto.createHmac("sha256", secret).update(`${purpose}:${encoded}`).digest("base64url");
+  return `${encoded}.${sig}`;
+}
+
+function verifyScopedToken(
+  tokenValue: string | null | undefined,
+  purpose: "unlock" | "gate",
+  expectedSlug: string,
+): boolean {
+  const secret = getProxySigningSecret();
+  if (!secret || !tokenValue || !expectedSlug) return false;
+  const dotIdx = tokenValue.indexOf(".");
+  if (dotIdx === -1) return false;
+  const encoded = tokenValue.slice(0, dotIdx);
+  const sig = tokenValue.slice(dotIdx + 1);
+  if (!encoded || !sig) return false;
+
+  const expectedSig = crypto
+    .createHmac("sha256", secret)
+    .update(`${purpose}:${encoded}`)
+    .digest("base64url");
+  const a = Buffer.from(sig, "utf8");
+  const b = Buffer.from(expectedSig, "utf8");
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return false;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as {
+      p?: string;
+      s?: string;
+      exp?: number;
+    };
+    return Boolean(
+      parsed &&
+        parsed.p === purpose &&
+        typeof parsed.s === "string" &&
+        parsed.s === expectedSlug.toLowerCase() &&
+        typeof parsed.exp === "number" &&
+        Date.now() <= parsed.exp,
+    );
+  } catch {
+    return false;
+  }
+}
+
+function extractCookieValue(cookieHeader: string | null | undefined, cookieName: string): string {
+  if (!cookieHeader) return "";
+  for (const part of cookieHeader.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() === cookieName) {
+      return part.slice(eq + 1).trim();
+    }
+  }
+  return "";
+}
+
+export function createPathLockUnlockToken(slug: string, ttlMs: number = 2 * 60 * 60 * 1000): string | null {
+  return signScopedToken("unlock", slug, ttlMs);
+}
+
+export function verifyPathLockUnlockToken(token: string | null | undefined, slug: string): boolean {
+  return verifyScopedToken(token, "unlock", slug);
+}
+
+export function createPathLockUnlockCookieHeader(
+  slug: string,
+  reqUrl: URL,
+  forwardedProto?: string | null,
+  ttlMs: number = 2 * 60 * 60 * 1000,
+  crossSite: boolean = false,
+): string | null {
+  const token = signScopedToken("unlock", slug, ttlMs);
+  if (!token) return null;
+  const isHttps = reqUrl.protocol === "https:" || (forwardedProto || "").toLowerCase() === "https";
+  const scopedPath = `/r/${encodeURIComponent(slug)}/proxy`;
+  const maxAgeSec = Math.max(60, Math.floor(ttlMs / 1000));
+  const sameSite = isHttps && crossSite ? "None" : "Lax";
+  return `${PATHLOCK_UNLOCK_COOKIE}=${token}; Path=${scopedPath}; SameSite=${sameSite}${isHttps ? "; Secure" : ""}; HttpOnly; Max-Age=${maxAgeSec}`;
+}
+
+export function createPathLockClearUnlockCookieHeader(
+  slug: string,
+  reqUrl: URL,
+  forwardedProto?: string | null,
+  crossSite: boolean = false,
+): string {
+  const isHttps = reqUrl.protocol === "https:" || (forwardedProto || "").toLowerCase() === "https";
+  const scopedPath = `/r/${encodeURIComponent(slug)}/proxy`;
+  const sameSite = isHttps && crossSite ? "None" : "Lax";
+  return `${PATHLOCK_UNLOCK_COOKIE}=; Path=${scopedPath}; SameSite=${sameSite}${isHttps ? "; Secure" : ""}; HttpOnly; Max-Age=0`;
+}
+
+export function verifyPathLockUnlockFromCookieHeader(
+  cookieHeader: string | null | undefined,
+  expectedSlug: string,
+): boolean {
+  return verifyScopedToken(extractCookieValue(cookieHeader, PATHLOCK_UNLOCK_COOKIE), "unlock", expectedSlug);
+}
+
+export function createPathLockGateToken(slug: string, ttlMs: number = 2 * 60 * 60 * 1000): string | null {
+  return signScopedToken("gate", slug, ttlMs);
+}
+
+export function verifyPathLockGateToken(token: string | null | undefined, slug: string): boolean {
+  return verifyScopedToken(token, "gate", slug);
+}
+
+export function createPathLockGateCookieHeader(
+  slug: string,
+  reqUrl: URL,
+  forwardedProto?: string | null,
+  ttlMs: number = 2 * 60 * 60 * 1000,
+  scopedToProxyOnly: boolean = false,
+  crossSite: boolean = false,
+): string | null {
+  const token = signScopedToken("gate", slug, ttlMs);
+  if (!token) return null;
+  const isHttps = reqUrl.protocol === "https:" || (forwardedProto || "").toLowerCase() === "https";
+  const scopedPath = scopedToProxyOnly
+    ? `/r/${encodeURIComponent(slug)}/proxy`
+    : `/r/${encodeURIComponent(slug)}`;
+  const maxAgeSec = Math.max(60, Math.floor(ttlMs / 1000));
+  const sameSite = isHttps && crossSite ? "None" : "Lax";
+  return `${PATHLOCK_GATE_COOKIE}=${token}; Path=${scopedPath}; SameSite=${sameSite}${isHttps ? "; Secure" : ""}; HttpOnly; Max-Age=${maxAgeSec}`;
+}
+
+export function verifyPathLockGateFromCookieHeader(
+  cookieHeader: string | null | undefined,
+  expectedSlug: string,
+): boolean {
+  return verifyScopedToken(extractCookieValue(cookieHeader, PATHLOCK_GATE_COOKIE), "gate", expectedSlug);
+}
+
+export function getPathLockCookieNames() {
+  return {
+    ctx: PATHLOCK_CTX_COOKIE,
+    unlock: PATHLOCK_UNLOCK_COOKIE,
+    gate: PATHLOCK_GATE_COOKIE,
+  };
+}
+
+/**
+ * Computes a strict `frame-ancestors` CSP directive allowing only LShorter's viewer origin,
+ * the link's verified domain, and localhost dev origins (never arbitrary third-party clickjacking).
+ */
+export function buildPathLockFrameCsp(
+  reqUrl: URL,
+  linkDomainName?: string | null,
+  viewerOrigin?: string | null,
+): string {
+  const ancestors = new Set<string>(["'self'"]);
+  const siteUrl = getSiteUrl();
+  try {
+    const su = new URL(siteUrl);
+    ancestors.add(su.origin);
+    if (!su.hostname.startsWith("www.")) {
+      ancestors.add(`${su.protocol}//www.${su.hostname}`);
+    }
+  } catch {}
+
+  const cleanLinkDomain = String(linkDomainName || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/.*$/, "");
+  if (
+    cleanLinkDomain &&
+    /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(
+      cleanLinkDomain,
+    )
+  ) {
+    ancestors.add(`https://${cleanLinkDomain}`);
+  }
+
+  const host = reqUrl.hostname.toLowerCase();
+  if (host === "localhost" || host === "view.localhost" || host === "127.0.0.1") {
+    const portPart = reqUrl.port ? `:${reqUrl.port}` : "";
+    ancestors.add(`http://localhost${portPart}`);
+    ancestors.add(`http://127.0.0.1${portPart}`);
+    ancestors.add(`http://view.localhost${portPart}`);
+    ancestors.add(`https://localhost${portPart}`);
+  }
+
+  if (viewerOrigin) {
+    try {
+      const vo = new URL(viewerOrigin);
+      const voHost = vo.hostname.toLowerCase();
+      if (
+        voHost === "lsho.cc" ||
+        voHost.endsWith(".lsho.cc") ||
+        voHost === cleanLinkDomain ||
+        voHost === "localhost" ||
+        voHost === "127.0.0.1" ||
+        voHost === "view.localhost"
+      ) {
+        ancestors.add(vo.origin);
+      }
+    } catch {}
+  }
+
+  return `frame-ancestors ${Array.from(ancestors).join(" ")}`;
 }
 
 /**
@@ -235,6 +546,7 @@ export function createPathLockContextCookie(
   reqUrl: URL,
   forwardedProto?: string | null,
   ttlMs: number = 30 * 60 * 1000,
+  crossSite: boolean = false,
 ): string | null {
   const secret = getProxySigningSecret();
   if (!secret) return null;
@@ -242,6 +554,9 @@ export function createPathLockContextCookie(
     slug: ctx.slug,
     targetUrl: ctx.targetUrl,
     hosts: Array.from(new Set(ctx.hosts.map((h) => h.toLowerCase()).filter(Boolean))),
+    pathLockMode: ctx.pathLockMode,
+    pathLockPrefix: ctx.pathLockPrefix,
+    hasGatePassword: Boolean(ctx.hasGatePassword),
     exp: Date.now() + ttlMs,
   };
   const encoded = Buffer.from(JSON.stringify(payloadObj), "utf8").toString("base64url");
@@ -250,7 +565,8 @@ export function createPathLockContextCookie(
     reqUrl.protocol === "https:" || (forwardedProto || "").toLowerCase() === "https";
   const scopedPath = `/r/${encodeURIComponent(ctx.slug)}/proxy`;
   const maxAgeSec = Math.max(10, Math.floor(ttlMs / 1000));
-  return `${PATHLOCK_CTX_COOKIE}=${encoded}.${sig}; Path=${scopedPath}; SameSite=Lax${isHttps ? "; Secure" : ""}; HttpOnly; Max-Age=${maxAgeSec}`;
+  const sameSite = isHttps && crossSite ? "None" : "Lax";
+  return `${PATHLOCK_CTX_COOKIE}=${encoded}.${sig}; Path=${scopedPath}; SameSite=${sameSite}${isHttps ? "; Secure" : ""}; HttpOnly; Max-Age=${maxAgeSec}`;
 }
 
 /**
@@ -453,6 +769,51 @@ export function rewriteSetCookiesForClient(
 }
 
 /**
+ * Extracts non-HttpOnly upstream cookies (never LShorter reserved cookies) so the client-side
+ * virtual `document.cookie` jar can expose them to SPAs even after `history.replaceState`.
+ */
+export function extractClientVisibleCookies(
+  allSetCookies: string[],
+  incomingCookieHeader?: string | null,
+): Array<{ name: string; value: string }> {
+  const map = new Map<string, string>();
+  const httpOnlyNames = new Set<string>();
+
+  for (const raw of allSetCookies) {
+    if (!raw || !raw.trim()) continue;
+    const parts = raw.split(";").map((p) => p.trim()).filter(Boolean);
+    if (parts.length === 0) continue;
+    const eqIdx = parts[0].indexOf("=");
+    if (eqIdx === -1) continue;
+    const name = parts[0].slice(0, eqIdx).trim();
+    const value = parts[0].slice(eqIdx + 1);
+    if (!name || isReservedOriginCookie(name)) continue;
+
+    const isHttpOnly = parts.slice(1).some((attr) => /^httponly$/i.test(attr));
+    if (isHttpOnly) {
+      httpOnlyNames.add(name);
+      map.delete(name);
+      continue;
+    }
+    const isDeleted = parts
+      .slice(1)
+      .some((attr) => /^max-age\s*=\s*0$/i.test(attr) || /^expires\s*=\s*thu,\s*01\s+jan\s+1970/i.test(attr));
+    if (isDeleted) {
+      map.delete(name);
+    } else {
+      map.set(name, value);
+    }
+  }
+
+  // Only expose explicitly non-HttpOnly Set-Cookie entries (never reflect incoming HttpOnly cookies!)
+  void incomingCookieHeader;
+  return Array.from(map.entries())
+    .filter(([name]) => !httpOnlyNames.has(name) && !isReservedOriginCookie(name))
+    .slice(0, 30)
+    .map(([name, value]) => ({ name, value }));
+}
+
+/**
  * Registers additional allowed hosts discovered after following an upstream redirect for a slug.
  */
 export function rememberAllowedHostsForSlug(slug: string, hosts: string[]): void {
@@ -558,15 +919,25 @@ export async function resolvePathLockLinkConfig(
       ? rawTarget
       : `https://${rawTarget}`;
 
+  const hasGatePassword = Boolean(
+    found.password ||
+      found.is_password_protected ||
+      (found as any).isPasswordProtected ||
+      (found as any).has_password ||
+      (found as any).hasPassword,
+  );
+
   return {
     slug: found.slug || slug,
     targetUrl,
+    domainName: found.domain || (found as any).domain_name || (found as any).domainName || "lsho.cc",
     pathLockMode: found.path_lock_mode || found.pathLockMode || "off",
     pathLockPrefix: found.path_lock_prefix || found.pathLockPrefix || "",
     pathLockMessage: found.path_lock_message || found.pathLockMessage || "",
     pathLockPassword: found.path_lock_password || found.pathLockPassword || "",
     pathLockAction: found.path_lock_action || found.pathLockAction || "block",
     pathLockFallbackPath: found.path_lock_fallback_path || found.pathLockFallbackPath || "",
+    hasGatePassword,
   };
 }
 
@@ -775,67 +1146,77 @@ export function rewriteHtmlForPathLock(
     return `<${tag}${nextAttrs}>`;
   });
 
-  // Astro islands (`component-url` / `renderer-url`)
-  out = out.replace(/<astro-island\b([^>]*?)>/gi, (_m, attrs) => {
-    const nextAttrs = attrs.replace(
-      /\b(component-url|renderer-url)=(["'])([^"']+)\2/gi,
-      (_am: string, attr: string, q: string, url: string) =>
-        `${attr}=${q}${toProxyAssetUrl(url, effectiveUrl, slug, allowedHosts)}${q}`,
-    );
-    return `<astro-island${nextAttrs}>`;
-  });
+  // Astro islands (`component-url` / `renderer-url`) — skip regex scan when no astro-island tag exists
+  if (out.includes("<astro-island") || out.includes("<ASTRO-ISLAND")) {
+    out = out.replace(/<astro-island\b([^>]*?)>/gi, (_m, attrs) => {
+      const nextAttrs = attrs.replace(
+        /\b(component-url|renderer-url)=(["'])([^"']+)\2/gi,
+        (_am: string, attr: string, q: string, url: string) =>
+          `${attr}=${q}${toProxyAssetUrl(url, effectiveUrl, slug, allowedHosts)}${q}`,
+      );
+      return `<astro-island${nextAttrs}>`;
+    });
+  }
 
-  // Existing <script type="importmap"> blocks: rewrite same-site paths & add root prefix mapping
-  out = out.replace(
-    /(<script\b[^>]*\btype=["']importmap["'][^>]*>)([\s\S]*?)(<\/script>)/gi,
-    (full, open, jsonBody, close) => {
-      try {
-        const parsed = JSON.parse(jsonBody);
-        if (parsed && typeof parsed === "object") {
-          const effU = new URL(effectiveUrl);
-          const proxyBase = `/r/${encodeURIComponent(slug)}/proxy/__p/${effU.protocol.replace(":", "")}/${encodeURIComponent(effU.host)}/`;
-          const rewriteMap = (mapObj: Record<string, string>) => {
-            const next: Record<string, string> = {};
-            for (const [k, v] of Object.entries(mapObj)) {
-              next[k] = typeof v === "string" ? toProxyAssetUrl(v, effectiveUrl, slug, allowedHosts) : v;
-            }
-            return next;
-          };
-          parsed.imports = { "/": proxyBase, ...(parsed.imports ? rewriteMap(parsed.imports) : {}) };
-          if (parsed.scopes && typeof parsed.scopes === "object") {
-            const nextScopes: Record<string, Record<string, string>> = {};
-            for (const [scopeKey, scopeVal] of Object.entries(parsed.scopes)) {
-              if (scopeVal && typeof scopeVal === "object") {
-                nextScopes[toProxyAssetUrl(scopeKey, effectiveUrl, slug, allowedHosts)] = rewriteMap(
-                  scopeVal as Record<string, string>,
-                );
+  // Existing <script type="importmap"> blocks — skip regex scan when no importmap exists
+  if (out.includes("importmap")) {
+    out = out.replace(
+      /(<script\b[^>]*\btype=["']importmap["'][^>]*>)([\s\S]*?)(<\/script>)/gi,
+      (full, open, jsonBody, close) => {
+        try {
+          const parsed = JSON.parse(jsonBody);
+          if (parsed && typeof parsed === "object") {
+            const effU = new URL(effectiveUrl);
+            const proxyBase = `/r/${encodeURIComponent(slug)}/proxy/__p/${effU.protocol.replace(":", "")}/${encodeURIComponent(effU.host)}/`;
+            const rewriteMap = (mapObj: Record<string, string>) => {
+              const next: Record<string, string> = {};
+              for (const [k, v] of Object.entries(mapObj)) {
+                next[k] = typeof v === "string" ? toProxyAssetUrl(v, effectiveUrl, slug, allowedHosts) : v;
               }
+              return next;
+            };
+            parsed.imports = { "/": proxyBase, ...(parsed.imports ? rewriteMap(parsed.imports) : {}) };
+            if (parsed.scopes && typeof parsed.scopes === "object") {
+              const nextScopes: Record<string, Record<string, string>> = {};
+              for (const [scopeKey, scopeVal] of Object.entries(parsed.scopes)) {
+                if (scopeVal && typeof scopeVal === "object") {
+                  nextScopes[toProxyAssetUrl(scopeKey, effectiveUrl, slug, allowedHosts)] = rewriteMap(
+                    scopeVal as Record<string, string>,
+                  );
+                }
+              }
+              parsed.scopes = nextScopes;
             }
-            parsed.scopes = nextScopes;
+            return open + JSON.stringify(parsed).replace(/</g, "\\u003c") + close;
           }
-          return open + JSON.stringify(parsed).replace(/</g, "\\u003c") + close;
-        }
-      } catch {}
-      return full;
-    },
-  );
+        } catch {}
+        return full;
+      },
+    );
+  }
 
-  // Inline style="...url(...)..." and style='...url(...)...' attributes
-  out = out.replace(
-    /\bstyle="([^"]*url\([^"]*)"/gi,
-    (_m, cssVal) => `style="${rewriteCssForPathLock(cssVal, effectiveUrl, slug, allowedHosts)}"`,
-  );
-  out = out.replace(
-    /\bstyle='([^']*url\([^']*)'/gi,
-    (_m, cssVal) => `style='${rewriteCssForPathLock(cssVal, effectiveUrl, slug, allowedHosts)}'`,
-  );
+  // Inline style="...url(...)..." and style='...url(...)...' attributes — fast guard
+  if (out.includes("url(") || out.includes("URL(")) {
+    out = out.replace(
+      /\bstyle="([^"]*url\([^"]*)"/gi,
+      (_m, cssVal) => `style="${rewriteCssForPathLock(cssVal, effectiveUrl, slug, allowedHosts)}"`,
+    );
+    out = out.replace(
+      /\bstyle='([^']*url\([^']*)'/gi,
+      (_m, cssVal) => `style='${rewriteCssForPathLock(cssVal, effectiveUrl, slug, allowedHosts)}'`,
+    );
+  }
 
-  // Inline <style> blocks
-  out = out.replace(
-    /(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi,
-    (_m, open, css, close) =>
-      open + rewriteCssForPathLock(css, effectiveUrl, slug, allowedHosts) + close,
-  );
+  // Inline <style> blocks — fast guard
+  if (out.includes("<style") || out.includes("<STYLE")) {
+    out = out.replace(
+      /(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi,
+      (_m, open, css, close) =>
+        css.includes("url(") || css.includes("@import")
+          ? open + rewriteCssForPathLock(css, effectiveUrl, slug, allowedHosts) + close
+          : open + css + close,
+    );
+  }
 
   return out;
 }
@@ -996,6 +1377,7 @@ function escapeHtmlText(str: string): string {
 export function buildRestrictedFallbackHtml(
   info: UpstreamRestrictionInfo,
   targetUrl: string,
+  viewerOrigin?: string,
 ): string {
   let validatedTarget = "#";
   try {
@@ -1007,6 +1389,7 @@ export function buildRestrictedFallbackHtml(
   const safeTarget = escapeHtmlText(validatedTarget);
   const safeMsg = escapeHtmlText(info.message);
   const safeProvider = escapeHtmlText(info.provider);
+  const postTargetOrigin = JSON.stringify(viewerOrigin || "*").replace(/</g, "\\u003c");
   const payload = JSON.stringify({
     type: "PATHLOCK_UPSTREAM_RESTRICTED",
     targetUrl: validatedTarget,
@@ -1024,7 +1407,7 @@ export function buildRestrictedFallbackHtml(
   <title>Contenu restreint par le site de destination</title>
   <script>
     try {
-      window.parent.postMessage(${payload}, "*");
+      window.parent.postMessage(${payload}, ${postTargetOrigin});
     } catch (e) {}
   </script>
 </head>
@@ -1050,10 +1433,12 @@ export function buildRestrictedFallbackHtml(
 export function buildPathLockBlockedHtml(
   blockedUrl: string,
   message?: string,
+  viewerOrigin?: string,
 ): string {
   const safeMsg = escapeHtmlText(
     message || "Cette route est restreinte par la protection PathLock™.",
   );
+  const postTargetOrigin = JSON.stringify(viewerOrigin || "*").replace(/</g, "\\u003c");
   const payload = JSON.stringify({
     type: "PATHLOCK_NAVIGATE",
     url: blockedUrl || "/blocked",
@@ -1068,7 +1453,7 @@ export function buildPathLockBlockedHtml(
   <title>Accès restreint — PathLock™</title>
   <script>
     try {
-      window.parent.postMessage(${payload}, "*");
+      window.parent.postMessage(${payload}, ${postTargetOrigin});
     } catch (e) {}
   </script>
 </head>
@@ -1100,6 +1485,8 @@ export interface HeadInjectionOptions {
   initialUnlocked: boolean;
   hasExistingImportMap?: boolean;
   isNestedEmbed?: boolean;
+  viewerOrigin?: string;
+  initialClientCookies?: Array<{ name: string; value: string }>;
 }
 
 /**
@@ -1145,6 +1532,8 @@ export function buildPathLockHeadInjection(opts: HeadInjectionOptions): string {
     allowAllSubpaths: parsedRoutes.allowAllSubpaths,
     hasExplicitRoot: parsedRoutes.hasExplicitRoot,
     initialUnlocked: opts.initialUnlocked,
+    viewerOrigin: opts.viewerOrigin || "",
+    initialClientCookies: Array.isArray(opts.initialClientCookies) ? opts.initialClientCookies : [],
   };
 
   // JSON-safe embed (escape `<` so `</script>` can never break out of inline script)
@@ -1169,9 +1558,62 @@ ${importMapTag}<script>
   var origPushState = window.history.pushState;
   var origReplaceState = window.history.replaceState;
 
+  // Security: Only trust server-verified initialUnlocked (never client sessionStorage or self-postMessage!)
+  var allowedViewerOrigin = CFG.viewerOrigin || "";
+  var parentTargetOrigin = allowedViewerOrigin || "*";
+  var unlockToken = "";
+
+  // Virtual document.cookie jar so dynamic SPAs reading non-HttpOnly cookies (e.g. XSRF-TOKEN)
+  // still see them after history.replaceState changes pathname away from /r/<slug>/proxy.
   try {
-    if (window.sessionStorage && window.sessionStorage.getItem("pathlock_unlocked_" + CFG.slug) === "true") {
-      isUnlocked = true;
+    var cookieJar = Object.create(null);
+    if (Array.isArray(CFG.initialClientCookies)) {
+      for (var ci = 0; ci < CFG.initialClientCookies.length; ci++) {
+        var cItem = CFG.initialClientCookies[ci];
+        if (cItem && cItem.name) cookieJar[cItem.name] = cItem.value || "";
+      }
+    }
+    var origCookieDesc =
+      Object.getOwnPropertyDescriptor(Document.prototype, "cookie") ||
+      Object.getOwnPropertyDescriptor(HTMLDocument.prototype, "cookie");
+    if (origCookieDesc && origCookieDesc.get && origCookieDesc.set) {
+      var reservedCookieRe = /^(__secure-authjs|authjs\.|next-auth\.|__host-|lsh_|theme$|__vercel)/i;
+      Object.defineProperty(document, "cookie", {
+        configurable: true,
+        get: function() {
+          var merged = Object.assign(Object.create(null), cookieJar);
+          try {
+            var nativeStr = origCookieDesc.get.call(document) || "";
+            var parts = nativeStr.split(";");
+            for (var pi = 0; pi < parts.length; pi++) {
+              var eq = parts[pi].indexOf("=");
+              if (eq === -1) continue;
+              var ck = parts[pi].slice(0, eq).trim();
+              var cv = parts[pi].slice(eq + 1).trim();
+              if (ck && !reservedCookieRe.test(ck)) merged[ck] = cv;
+            }
+          } catch (e) {}
+          return Object.keys(merged).map(function(k) { return k + "=" + merged[k]; }).join("; ");
+        },
+        set: function(val) {
+          var s = String(val || "");
+          var first = s.split(";")[0] || "";
+          var eq = first.indexOf("=");
+          if (eq === -1) return;
+          var ck = first.slice(0, eq).trim();
+          var cv = first.slice(eq + 1).trim();
+          if (!ck || reservedCookieRe.test(ck)) return;
+          if (/max-age\\s*=\\s*0/i.test(s) || /expires\\s*=\\s*thu,\\s*01\\s+jan\\s+1970/i.test(s)) {
+            delete cookieJar[ck];
+          } else {
+            cookieJar[ck] = cv;
+          }
+          try {
+            var scopedCookie = ck + "=" + cv + "; Path=" + CFG.proxyPrefix + "; SameSite=Lax" + (window.location.protocol === "https:" ? "; Secure" : "");
+            origCookieDesc.set.call(document, scopedCookie);
+          } catch (e) {}
+        },
+      });
     }
   } catch (e) {}
 
@@ -1186,12 +1628,28 @@ ${importMapTag}<script>
     isHistoryApiCall = false;
   }
 
+  // Strictly validate message sender (must come from parent/top CloakedViewer, NEVER from self or foreign origin!)
   window.addEventListener("message", function(e) {
     if (!e || !e.data) return;
+    if (e.source === window) return;
+    if (e.source !== window.parent && e.source !== window.top) return;
+    if (allowedViewerOrigin && e.origin !== allowedViewerOrigin && e.origin !== window.location.origin) return;
     if (e.data.type === "PATHLOCK_UNLOCK") {
-      isUnlocked = true;
+      if (typeof e.data.unlockToken === "string" && e.data.unlockToken.length > 10) {
+        unlockToken = e.data.unlockToken;
+        isUnlocked = true;
+        try {
+          if (origFetch) {
+            origFetch(CFG.proxyPrefix + "?set_unlock=1&pl_unlock=" + encodeURIComponent(unlockToken), {
+              method: "GET",
+              credentials: "same-origin",
+            }).catch(function() {});
+          }
+        } catch (err) {}
+      }
     } else if (e.data.type === "PATHLOCK_LOCK") {
       isUnlocked = false;
+      unlockToken = "";
     }
   });
 
@@ -1209,8 +1667,26 @@ ${importMapTag}<script>
         s = s.replace(/^(https?:)?\\/\\/[^/?#]+/i, "") || "/";
       }
     }
-    s = (s.split(/[?#]/)[0] || "").replace(/\\/{2,}/g, "/");
-    return s.replace(/^\\/+/, "").replace(/\\/+$/, "").toLowerCase();
+    s = (s.split(/[?#]/)[0] || "");
+    for (var di = 0; di < 3; di++) {
+      try {
+        var dec = decodeURIComponent(s);
+        if (dec === s) break;
+        s = dec;
+      } catch (e) {
+        break;
+      }
+    }
+    s = s.replace(/\\\\/g, "/").replace(/\\/{2,}/g, "/");
+    var segs = s.split("/");
+    var stack = [];
+    for (var si = 0; si < segs.length; si++) {
+      var seg = segs[si];
+      if (!seg || seg === ".") continue;
+      if (seg === "..") { stack.pop(); continue; }
+      stack.push(seg);
+    }
+    return stack.join("/").toLowerCase();
   }
 
   var allowedApexA = normHost((function(){ try { return new URL(CFG.parsedBaseOrigin).hostname; } catch(e) { return ""; } })());
@@ -1376,7 +1852,7 @@ ${importMapTag}<script>
         u = new URL(u.pathname + u.search + u.hash, CFG.effectiveOrigin);
       }
       if (isAssetSubdomainOrSame(u.hostname)) {
-        return CFG.proxyPrefix + "?url=" + encodeURIComponent(u.href) + "&embed=1" + (isUnlocked ? "&unlocked=1" : "");
+        return CFG.proxyPrefix + "?url=" + encodeURIComponent(u.href) + "&embed=1" + (isUnlocked && unlockToken ? "&pl_unlock=" + encodeURIComponent(unlockToken) : "");
       }
     } catch (e) {}
     return rawUrl;
@@ -1759,7 +2235,7 @@ ${importMapTag}<script>
           url: blockedUrl || "/blocked",
           blocked: true
         },
-        "*"
+        parentTargetOrigin
       );
     } catch (e) {}
   }
@@ -1800,7 +2276,7 @@ ${importMapTag}<script>
               alreadyOnFallback: alreadyOnFallback,
               fromNestedEmbed: Boolean(CFG.isNestedEmbed),
             },
-            "*"
+            parentTargetOrigin
           );
         } catch (e) {}
 
@@ -1818,7 +2294,7 @@ ${importMapTag}<script>
           "?url=" +
           encodeURIComponent(CFG.fallbackUrl) +
           "&fb=1" +
-          (isUnlocked ? "&unlocked=1" : "");
+          (isUnlocked && unlockToken ? "&pl_unlock=" + encodeURIComponent(unlockToken) : "");
         return;
       }
     }
@@ -1834,9 +2310,10 @@ ${importMapTag}<script>
           type: "PATHLOCK_NAVIGATE",
           url: nextPathname || "/",
           effectivePath: CFG.effectivePathname || "/",
+          effectiveUrl: CFG.effectiveUrl || "",
           blocked: false
         },
-        "*"
+        parentTargetOrigin
       );
     } catch (e) {}
   }
@@ -1844,13 +2321,13 @@ ${importMapTag}<script>
   function notifyLoading(isLoading) {
     if (CFG.isNestedEmbed) return;
     try {
-      window.parent.postMessage({ type: "PATHLOCK_LOADING", loading: Boolean(isLoading) }, "*");
+      window.parent.postMessage({ type: "PATHLOCK_LOADING", loading: Boolean(isLoading) }, parentTargetOrigin);
     } catch (e) {}
   }
 
   function navigateViaProxy(targetHref) {
     notifyLoading(true);
-    window.location.href = CFG.proxyPrefix + "?url=" + encodeURIComponent(targetHref) + (CFG.isNestedEmbed ? "&embed=1" : "") + (isUnlocked ? "&unlocked=1" : "");
+    window.location.href = CFG.proxyPrefix + "?url=" + encodeURIComponent(targetHref) + (CFG.isNestedEmbed ? "&embed=1" : "") + (isUnlocked && unlockToken ? "&pl_unlock=" + encodeURIComponent(unlockToken) : "");
   }
 
   var origFetch = window.fetch ? window.fetch.bind(window) : null;
@@ -1915,8 +2392,22 @@ ${importMapTag}<script>
           if (init) {
             fetchInit = Object.assign({}, init);
             if (fetchInit.credentials === "omit") fetchInit.credentials = "same-origin";
-          } else if (typeof Request !== "undefined" && mappedInput instanceof Request && mappedInput.credentials === "omit") {
-            mappedInput = new Request(mappedInput, { credentials: "same-origin" });
+            if (isUnlocked && unlockToken) {
+              var hdrs = new Headers(fetchInit.headers || (typeof Request !== "undefined" && input instanceof Request ? input.headers : undefined));
+              hdrs.set("X-PathLock-Unlock", unlockToken);
+              fetchInit.headers = hdrs;
+            }
+          } else if (typeof Request !== "undefined" && mappedInput instanceof Request) {
+            if (mappedInput.credentials === "omit" || (isUnlocked && unlockToken)) {
+              var reqHdrs = new Headers(mappedInput.headers);
+              if (isUnlocked && unlockToken) reqHdrs.set("X-PathLock-Unlock", unlockToken);
+              mappedInput = new Request(mappedInput, {
+                credentials: mappedInput.credentials === "omit" ? "same-origin" : mappedInput.credentials,
+                headers: reqHdrs,
+              });
+            }
+          } else if (isUnlocked && unlockToken) {
+            fetchInit = { credentials: "same-origin", headers: { "X-PathLock-Unlock": unlockToken } };
           }
         }
       } catch (e) {}
@@ -2192,7 +2683,7 @@ ${importMapTag}<script>
 
       prefetchedAt[check.url] = now;
       activePrefetches++;
-      var prefetchUrl = CFG.proxyPrefix + "?url=" + encodeURIComponent(check.url) + (isUnlocked ? "&unlocked=1" : "") + "&prefetch=1";
+      var prefetchUrl = CFG.proxyPrefix + "?url=" + encodeURIComponent(check.url) + (isUnlocked && unlockToken ? "&pl_unlock=" + encodeURIComponent(unlockToken) : "") + "&prefetch=1";
       origFetch(prefetchUrl, { method: "GET", credentials: "same-origin", priority: "low" })
         .catch(function() {})
         .finally(function() { activePrefetches = Math.max(0, activePrefetches - 1); });
@@ -2348,7 +2839,7 @@ ${importMapTag}<script>
 
   if (!CFG.isNestedEmbed) {
     try {
-      window.parent.postMessage({ type: "PATHLOCK_READY", effectiveUrl: CFG.effectiveUrl }, "*");
+      window.parent.postMessage({ type: "PATHLOCK_READY", effectiveUrl: CFG.effectiveUrl, effectivePath: CFG.effectivePathname || "/" }, parentTargetOrigin);
     } catch (e) {}
   }
 })();

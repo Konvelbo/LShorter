@@ -1,10 +1,22 @@
 import React from "react";
+import { cookies, headers } from "next/headers";
 import { notFound, redirect } from "next/navigation";
 import { CloakedViewer, CloakedViewerLink } from "@/components/cloaked-viewer";
 import { fetchWorkerLink } from "@/lib/redirect-engine";
+import { getPathLockSandboxOrigin } from "@/lib/pathlock-routes";
+import {
+  createPathLockUnlockToken,
+  getPathLockCookieNames,
+  verifyPathLockUnlockToken,
+} from "@/lib/pathlock-proxy";
+import {
+  resolveTrustedViewerOrigin,
+  warmPathLockProxyHtml,
+} from "@/lib/pathlock-prefetch";
 
 interface ResolvedLinkResult {
   link: CloakedViewerLink | null;
+  domainName?: string;
   requiresGate: boolean;
 }
 
@@ -46,6 +58,8 @@ async function getLink(slug: string): Promise<ResolvedLinkResult> {
           : `https://${rawTarget}`;
 
       return {
+        domainName:
+          found.domain || (found as any).domain_name || (found as any).domainName || "lsho.cc",
         link: {
           slug: found.slug || slug,
           targetUrl,
@@ -90,5 +104,63 @@ export default async function CloakedViewPage({
     notFound();
   }
 
-  return <CloakedViewer link={result.link} />;
+  const hdrs = await headers();
+  const host = hdrs.get("x-forwarded-host") || hdrs.get("host") || "lsho.cc";
+  const protoHeader = (hdrs.get("x-forwarded-proto") || "").toLowerCase();
+  const proto =
+    protoHeader ||
+    (host.startsWith("localhost") ||
+    host.startsWith("127.0.0.1") ||
+    host.startsWith("view.localhost")
+      ? "http"
+      : "https");
+  const rawViewerOrigin = `${proto}://${host}`;
+  const viewerOrigin = resolveTrustedViewerOrigin(
+    rawViewerOrigin,
+    rawViewerOrigin,
+    result.domainName,
+  );
+  const proxyOrigin = getPathLockSandboxOrigin(viewerOrigin) || viewerOrigin;
+
+  // Verify server-side HttpOnly unlock cookie (never trust client sessionStorage!)
+  const cookieStore = await cookies();
+  const { unlock: unlockCookieName } = getPathLockCookieNames();
+  const rawUnlockCookie = cookieStore.get(unlockCookieName)?.value;
+  const initialUnlocked = verifyPathLockUnlockToken(rawUnlockCookie, result.link.slug);
+  const initialUnlockToken = initialUnlocked
+    ? createPathLockUnlockToken(result.link.slug) || undefined
+    : undefined;
+
+  // Non-blocking SSR HTML prefetch warmup so upstream target fetch overlaps client shell load
+  const mode = String(result.link.pathLockMode || "off").trim().toLowerCase();
+  if (mode !== "off") {
+    warmPathLockProxyHtml({
+      config: {
+        slug: result.link.slug,
+        targetUrl: result.link.targetUrl,
+        domainName: result.domainName,
+        pathLockMode: result.link.pathLockMode || "strict",
+        pathLockPrefix: result.link.pathLockPrefix || "",
+        pathLockMessage: result.link.pathLockMessage || "",
+        pathLockPassword: "",
+        pathLockAction: result.link.pathLockAction || "block",
+        pathLockFallbackPath: result.link.pathLockFallbackPath || "",
+        hasGatePassword: false,
+      },
+      viewerOrigin,
+      isUnlocked: initialUnlocked,
+      userAgent: hdrs.get("user-agent"),
+      acceptLanguage: hdrs.get("accept-language"),
+      forwardedProto: proto,
+    });
+  }
+
+  return (
+    <CloakedViewer
+      link={result.link}
+      proxyOrigin={proxyOrigin}
+      initialUnlocked={initialUnlocked}
+      initialUnlockToken={initialUnlockToken}
+    />
+  );
 }

@@ -33,6 +33,10 @@ export default function PasswordGatePage() {
   const [pathLockMode, setPathLockMode] = useState<string>("off");
   const [pathLockPrefix, setPathLockPrefix] = useState<string>("");
   const [pathLockMessage, setPathLockMessage] = useState<string>("");
+  const [pathLockAction, setPathLockAction] = useState<string>("block");
+  const [pathLockFallbackPath, setPathLockFallbackPath] = useState<string>("");
+  const [hasUnlockPassword, setHasUnlockPassword] = useState<boolean>(false);
+  const [gateToken, setGateToken] = useState<string | undefined>(undefined);
   const [metaTitle, setMetaTitle] = useState<string | null>(null);
 
   const handleUnlock = async (e: React.FormEvent) => {
@@ -107,6 +111,10 @@ export default function PasswordGatePage() {
       setPathLockMode(data.pathLockMode || "off");
       setPathLockPrefix(data.pathLockPrefix || "");
       setPathLockMessage(data.pathLockMessage || "");
+      setPathLockAction(data.pathLockAction || "block");
+      setPathLockFallbackPath(data.pathLockFallbackPath || "");
+      setHasUnlockPassword(Boolean(data.hasUnlockPassword));
+      setGateToken(typeof data.gateToken === "string" ? data.gateToken : undefined);
       setMetaTitle(data.metaTitle);
       setIsVerifying(false);
 
@@ -128,6 +136,7 @@ export default function PasswordGatePage() {
   if (isUnlocked && isCloaked && unlockedTargetUrl) {
     return (
       <CloakedViewer
+        gateToken={gateToken}
         link={{
           slug,
           targetUrl: unlockedTargetUrl,
@@ -136,6 +145,9 @@ export default function PasswordGatePage() {
           pathLockMode,
           pathLockPrefix,
           pathLockMessage,
+          pathLockAction,
+          pathLockFallbackPath,
+          hasUnlockPassword,
         }}
       />
     );

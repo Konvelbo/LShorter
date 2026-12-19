@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { isPathAllowedByPathLock } from "@/lib/pathlock-routes";
 import {
   extractSetCookiesFromResponse,
   getAllowedHostsForConfig,
@@ -13,6 +14,9 @@ import {
   rewriteSetCookiesForClient,
   safeUpstreamFetch,
   verifyPathLockContextFromCookieHeader,
+  verifyPathLockGateFromCookieHeader,
+  verifyPathLockUnlockFromCookieHeader,
+  verifyPathLockUnlockToken,
 } from "@/lib/pathlock-proxy";
 
 export const dynamic = "force-dynamic";
@@ -192,6 +196,21 @@ function isPublicBuildAssetPathname(pathname: string): boolean {
   return /\.(js|mjs|cjs|css|woff2?|ttf|eot|otf|wasm)$/i.test(pathname);
 }
 
+function isAlwaysAllowedAssetOrApiPath(pathname: string): boolean {
+  if (isStaticAssetPathname(pathname)) return true;
+  return /^\/(api|ajax|graphql|_next\/static|_next\/image|cdn-cgi\/image)\b/i.test(pathname);
+}
+
+function extractPathLockCandidateFromAssetUrl(parsedUrl: URL): string {
+  // Next.js Pages Router data routes `/_next/data/<buildId>/<route>.json` correspond to `<route>`
+  const nextDataMatch = parsedUrl.pathname.match(/^\/_next\/data\/[^/]+(\/.*)\.json$/i);
+  if (nextDataMatch) {
+    const inner = nextDataMatch[1].replace(/\/index$/i, "") || "/";
+    return `${parsedUrl.origin}${inner}`;
+  }
+  return parsedUrl.href;
+}
+
 function buildStaticCachedResponse(cached: CachedStaticAsset, finalUrl: string): NextResponse {
   return new NextResponse(cached.body, {
     status: cached.status,
@@ -257,8 +276,17 @@ async function handleAssetProxy(
   const isPublicBuildAsset =
     isStaticFileCandidate && isPublicBuildAssetPathname(targetUrlParsed.pathname);
 
+  const incomingCookieHeader = req.headers.get("cookie");
+  const signedCtx = verifyPathLockContextFromCookieHeader(incomingCookieHeader, slug);
+
   const assetCacheKey = `${slug.toLowerCase()}:${parsedTarget.url}`;
-  if (isStaticFileCandidate && !reqUrl.searchParams.has("force")) {
+  const canUseFastStaticCache =
+    isStaticFileCandidate &&
+    !reqUrl.searchParams.has("force") &&
+    Boolean(signedCtx) &&
+    (!signedCtx?.hasGatePassword || verifyPathLockGateFromCookieHeader(incomingCookieHeader, slug));
+
+  if (canUseFastStaticCache) {
     const cached = getCachedAsset(assetCacheKey);
     if (cached) {
       return buildStaticCachedResponse(cached, parsedTarget.url);
@@ -273,19 +301,24 @@ async function handleAssetProxy(
   }
 
   // Fast path: verify short-lived HMAC-signed PathLock context cookie in <0.1ms (ZERO Worker round-trip!)
-  const incomingCookieHeader = req.headers.get("cookie");
-  const signedCtx = verifyPathLockContextFromCookieHeader(incomingCookieHeader, slug);
   let targetConfigUrl = "";
   let configHost = "";
   let allowedHosts: string[] = [];
+  let pathLockMode = "off";
+  let pathLockPrefix = "";
+  let hasGatePassword = false;
 
   if (
     signedCtx &&
+    signedCtx.pathLockMode !== undefined &&
     isSafeProxyTargetUrl(parsedTarget.url, signedCtx.targetUrl) &&
     isSameSiteOrAllowedHost(parsedTarget.url, signedCtx.hosts)
   ) {
     targetConfigUrl = signedCtx.targetUrl;
     allowedHosts = signedCtx.hosts;
+    pathLockMode = signedCtx.pathLockMode || "off";
+    pathLockPrefix = signedCtx.pathLockPrefix || "";
+    hasGatePassword = Boolean(signedCtx.hasGatePassword);
     try {
       configHost = new URL(targetConfigUrl).hostname;
     } catch {
@@ -298,6 +331,9 @@ async function handleAssetProxy(
       return NextResponse.json({ error: "Link not found" }, { status: 404 });
     }
     targetConfigUrl = config.targetUrl;
+    pathLockMode = config.pathLockMode || "off";
+    pathLockPrefix = config.pathLockPrefix || "";
+    hasGatePassword = Boolean(config.hasGatePassword);
     try {
       configHost = new URL(config.targetUrl).hostname;
     } catch {
@@ -317,6 +353,51 @@ async function handleAssetProxy(
       !isSameSiteOrAllowedHost(parsedTarget.url, allowedHosts)
     ) {
       return NextResponse.json({ error: "Forbidden asset host" }, { status: 403 });
+    }
+  }
+
+  // Enforce Password Gate server-side on ALL proxied assets & dynamic routes (SEC-2)
+  if (hasGatePassword && !verifyPathLockGateFromCookieHeader(incomingCookieHeader, slug)) {
+    return NextResponse.json({ error: "Password gate required" }, { status: 403 });
+  }
+
+  // Serve cached static assets after gate check when no signedCtx was sent (e.g. cold sub-request)
+  if (isStaticFileCandidate && !canUseFastStaticCache && !reqUrl.searchParams.has("force")) {
+    const cached = getCachedAsset(assetCacheKey);
+    if (cached) {
+      return buildStaticCachedResponse(cached, parsedTarget.url);
+    }
+  }
+
+  const targetConfigPathname = (() => {
+    try {
+      return new URL(targetConfigUrl).pathname || "/";
+    } catch {
+      return "/";
+    }
+  })();
+
+  const isUnlocked =
+    verifyPathLockUnlockFromCookieHeader(incomingCookieHeader, slug) ||
+    verifyPathLockUnlockToken(req.headers.get("x-pathlock-unlock"), slug);
+
+  // Enforce PathLock route boundary on non-static pages, RSC payloads, and Next.js data routes (SEC-4)
+  if (
+    pathLockMode &&
+    pathLockMode !== "off" &&
+    !isUnlocked &&
+    !isAlwaysAllowedAssetOrApiPath(targetUrlParsed.pathname)
+  ) {
+    const candidateForPathLock = extractPathLockCandidateFromAssetUrl(targetUrlParsed);
+    const allowedByPathLock = isPathAllowedByPathLock({
+      mode: pathLockMode,
+      attemptPathOrUrl: candidateForPathLock,
+      rawPrefix: pathLockPrefix,
+      slug,
+      targetPaths: [targetConfigPathname],
+    });
+    if (!allowedByPathLock) {
+      return NextResponse.json({ error: "Path blocked by PathLock" }, { status: 403 });
     }
   }
 
@@ -448,6 +529,29 @@ async function handleAssetProxy(
     );
     const contentType = upstreamRes.headers.get("content-type") || "application/octet-stream";
     const lowerCt = contentType.toLowerCase();
+
+    // Post-fetch PathLock enforcement: block HTML / RSC / post-redirect leaks of disallowed routes (SEC-4)
+    if (pathLockMode && pathLockMode !== "off" && !isUnlocked) {
+      const finalParsed = new URL(finalUrl);
+      const isHtmlOrRsc = lowerCt.includes("text/html") || lowerCt.includes("text/x-component");
+      const redirectedToNonAsset =
+        finalUrl !== parsedTarget.url && !isAlwaysAllowedAssetOrApiPath(finalParsed.pathname);
+      if (isHtmlOrRsc || redirectedToNonAsset) {
+        const finalCandidate = extractPathLockCandidateFromAssetUrl(finalParsed);
+        const postAllowed = isPathAllowedByPathLock({
+          mode: pathLockMode,
+          attemptPathOrUrl: finalCandidate,
+          rawPrefix: pathLockPrefix,
+          slug,
+          targetPaths: [targetConfigPathname],
+        });
+        if (!postAllowed) {
+          try { await upstreamRes.body?.cancel(); } catch {}
+          finalizeInFlight(null);
+          return NextResponse.json({ error: "Path blocked by PathLock" }, { status: 403 });
+        }
+      }
+    }
 
     const isDynamicAjax =
       req.method !== "GET" ||

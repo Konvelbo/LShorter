@@ -4,7 +4,7 @@ const nextConfig: NextConfig = {
   compress: true,
   devIndicators: false,
   poweredByHeader: false,
-  allowedDevOrigins: ["127.0.0.1", "localhost"],
+  allowedDevOrigins: ["127.0.0.1", "localhost", "view.localhost"],
   experimental: {
     serverActions: {
       allowedOrigins: [
@@ -13,6 +13,7 @@ const nextConfig: NextConfig = {
         "*.vercel.app",
         "**.vercel.app",
         "localhost:3000",
+        "view.localhost:3000",
         "127.0.0.1:3000",
       ],
     },
@@ -170,19 +171,6 @@ const nextConfig: NextConfig = {
           {
             key: "Access-Control-Allow-Methods",
             value: "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
-          },
-        ],
-      },
-      {
-        source: "/r/:slug/proxy",
-        headers: [
-          {
-            key: "X-Frame-Options",
-            value: "SAMEORIGIN",
-          },
-          {
-            key: "Content-Security-Policy",
-            value: "frame-ancestors 'self'",
           },
         ],
       },

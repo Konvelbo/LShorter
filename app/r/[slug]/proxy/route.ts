@@ -5,10 +5,15 @@ import {
 } from "@/lib/pathlock-routes";
 import {
   buildPathLockBlockedHtml,
+  buildPathLockFrameCsp,
   buildPathLockHeadInjection,
   buildRestrictedFallbackHtml,
+  createPathLockClearUnlockCookieHeader,
   createPathLockContextCookie,
+  createPathLockGateCookieHeader,
+  createPathLockUnlockCookieHeader,
   detectUpstreamRestriction,
+  extractClientVisibleCookies,
   extractSetCookiesFromResponse,
   getAllowedHostsForConfig,
   getMergedUpstreamCookies,
@@ -23,57 +28,34 @@ import {
   rewriteSetCookiesForClient,
   safeUpstreamFetch,
   verifyPathLockContextFromCookieHeader,
+  verifyPathLockGateFromCookieHeader,
+  verifyPathLockGateToken,
+  verifyPathLockUnlockFromCookieHeader,
+  verifyPathLockUnlockToken,
 } from "@/lib/pathlock-proxy";
+import {
+  buildPathLockPrefetchKey,
+  consumePrefetchedHtml,
+  HTML_PREFETCH_TTL_MS,
+  htmlPrefetchCache,
+  htmlPrefetchInFlight,
+  PrefetchedHtmlEntry,
+  resolveTrustedViewerOrigin,
+  setPrefetchedHtml,
+} from "@/lib/pathlock-prefetch";
 
 export const dynamic = "force-dynamic";
 
-interface PrefetchedHtmlEntry {
-  html: string;
-  status: number;
-  clientSetCookies: string[];
-  contextCookie: string | null;
-  expiresAt: number;
-}
-
-const globalHtmlPrefetchStore = globalThis as unknown as {
-  __lshorterHtmlPrefetchCache?: Map<string, PrefetchedHtmlEntry>;
-  __lshorterHtmlPrefetchInFlight?: Map<string, Promise<PrefetchedHtmlEntry | null>>;
-};
-
-const htmlPrefetchCache =
-  globalHtmlPrefetchStore.__lshorterHtmlPrefetchCache ??
-  (globalHtmlPrefetchStore.__lshorterHtmlPrefetchCache = new Map<string, PrefetchedHtmlEntry>());
-
-const htmlPrefetchInFlight =
-  globalHtmlPrefetchStore.__lshorterHtmlPrefetchInFlight ??
-  (globalHtmlPrefetchStore.__lshorterHtmlPrefetchInFlight = new Map<string, Promise<PrefetchedHtmlEntry | null>>());
-
-const MAX_HTML_PREFETCH_ENTRIES = 120;
-const HTML_PREFETCH_TTL_MS = 15_000;
-
-function setPrefetchedHtml(key: string, entry: PrefetchedHtmlEntry): void {
-  if (htmlPrefetchCache.size >= MAX_HTML_PREFETCH_ENTRIES) {
-    const oldest = htmlPrefetchCache.keys().next().value;
-    if (oldest !== undefined) htmlPrefetchCache.delete(oldest);
-  }
-  htmlPrefetchCache.set(key, entry);
-}
-
-function consumePrefetchedHtml(key: string): PrefetchedHtmlEntry | null {
-  const entry = htmlPrefetchCache.get(key);
-  if (!entry) return null;
-  htmlPrefetchCache.delete(key);
-  if (Date.now() > entry.expiresAt) return null;
-  return entry;
-}
-
-function buildHtmlResponseFromEntry(entry: PrefetchedHtmlEntry): NextResponse {
+function buildHtmlResponseFromEntry(
+  entry: PrefetchedHtmlEntry,
+  frameCsp: string,
+  extraCookies: Array<string | null> = [],
+): NextResponse {
   const htmlRes = new NextResponse(entry.html, {
     status: entry.status,
     headers: {
       "Content-Type": "text/html; charset=utf-8",
-      "X-Frame-Options": "SAMEORIGIN",
-      "Content-Security-Policy": "frame-ancestors 'self'",
+      "Content-Security-Policy": frameCsp,
       "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
     },
   });
@@ -82,6 +64,9 @@ function buildHtmlResponseFromEntry(entry: PrefetchedHtmlEntry): NextResponse {
   }
   for (const sc of entry.clientSetCookies) {
     htmlRes.headers.append("Set-Cookie", sc);
+  }
+  for (const ec of extraCookies) {
+    if (ec) htmlRes.headers.append("Set-Cookie", ec);
   }
   return htmlRes;
 }
@@ -110,8 +95,110 @@ export async function GET(
     return new NextResponse("Unsafe target URL", { status: 403 });
   }
 
+  const incomingReferer = req.headers.get("referer") || "";
+  const viewerOrigin = resolveTrustedViewerOrigin(
+    req.nextUrl.searchParams.get("vo") || incomingReferer || req.headers.get("origin"),
+    req.nextUrl.origin,
+    config.domainName,
+  );
+  const frameCsp = buildPathLockFrameCsp(req.nextUrl, config.domainName, viewerOrigin);
+  const isCrossSiteViewer =
+    (req.headers.get("sec-fetch-site") || "").toLowerCase() === "cross-site";
+  const forwardedProto = req.headers.get("x-forwarded-proto");
+  const incomingCookieHeader = req.headers.get("cookie");
+
+  // 1. Dedicated fast cookie-minting endpoint for post-unlock sandbox handoff
+  if (req.nextUrl.searchParams.get("set_unlock") === "1") {
+    const token = req.nextUrl.searchParams.get("pl_unlock");
+    if (!verifyPathLockUnlockToken(token, config.slug)) {
+      return new NextResponse("Forbidden", { status: 403 });
+    }
+    const unlockCookie = createPathLockUnlockCookieHeader(
+      config.slug,
+      req.nextUrl,
+      forwardedProto,
+      2 * 60 * 60 * 1000,
+      isCrossSiteViewer,
+    );
+    const res = new NextResponse(null, {
+      status: 204,
+      headers: { "Cache-Control": "no-store" },
+    });
+    if (unlockCookie) res.headers.append("Set-Cookie", unlockCookie);
+    return res;
+  }
+
+  // 2. Enforce Password Gate server-side (SEC-2): never serve target HTML without verified gate cookie/token
+  const extraSetCookies: Array<string | null> = [];
+  if (config.hasGatePassword) {
+    const hasGateCookie = verifyPathLockGateFromCookieHeader(incomingCookieHeader, config.slug);
+    const plGateParam = req.nextUrl.searchParams.get("pl_gate");
+    const hasValidGateToken = Boolean(
+      plGateParam && verifyPathLockGateToken(plGateParam, config.slug),
+    );
+    if (!hasGateCookie && !hasValidGateToken) {
+      return new NextResponse(
+        buildPathLockBlockedHtml(
+          "/locked",
+          "Ce lien est protégé par mot de passe. Veuillez d'abord le déverrouiller sur la page d'accès.",
+          viewerOrigin,
+        ),
+        {
+          status: 403,
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Content-Security-Policy": frameCsp,
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+          },
+        },
+      );
+    }
+    if (hasValidGateToken && !hasGateCookie) {
+      extraSetCookies.push(
+        createPathLockGateCookieHeader(
+          config.slug,
+          req.nextUrl,
+          forwardedProto,
+          2 * 60 * 60 * 1000,
+          true,
+          isCrossSiteViewer,
+        ),
+      );
+    }
+  }
+
+  // 3. Server-verified PathLock unlock state (SEC-1): NEVER trust bare `?unlocked=1`!
+  const isRevokingUnlock = req.nextUrl.searchParams.get("revoke_unlock") === "1";
+  const hasUnlockCookie =
+    !isRevokingUnlock && verifyPathLockUnlockFromCookieHeader(incomingCookieHeader, config.slug);
+  const plUnlockParam = !isRevokingUnlock ? req.nextUrl.searchParams.get("pl_unlock") : null;
+  const hasValidUnlockToken = Boolean(
+    plUnlockParam && verifyPathLockUnlockToken(plUnlockParam, config.slug),
+  );
+  const isUnlocked = hasUnlockCookie || hasValidUnlockToken;
+
+  if (isRevokingUnlock) {
+    extraSetCookies.push(
+      createPathLockClearUnlockCookieHeader(
+        config.slug,
+        req.nextUrl,
+        forwardedProto,
+        isCrossSiteViewer,
+      ),
+    );
+  } else if (hasValidUnlockToken && !hasUnlockCookie) {
+    extraSetCookies.push(
+      createPathLockUnlockCookieHeader(
+        config.slug,
+        req.nextUrl,
+        forwardedProto,
+        2 * 60 * 60 * 1000,
+        isCrossSiteViewer,
+      ),
+    );
+  }
+
   const requestedUrlParam = req.nextUrl.searchParams.get("url");
-  const isUnlockedParam = req.nextUrl.searchParams.get("unlocked") === "1";
   const isPrefetchParam = req.nextUrl.searchParams.get("prefetch") === "1";
   const isEmbedParam = req.nextUrl.searchParams.get("embed") === "1";
   const isFallbackAttempt = req.nextUrl.searchParams.get("fb") === "1";
@@ -124,7 +211,7 @@ export async function GET(
     fallbackPath: config.pathLockFallbackPath || "",
     slug: config.slug,
   });
-  const incomingCookieHeader = req.headers.get("cookie");
+
   const signedCtx = verifyPathLockContextFromCookieHeader(incomingCookieHeader, config.slug);
   if (signedCtx && signedCtx.hosts.length > 0) {
     rememberAllowedHostsForSlug(config.slug, signedCtx.hosts);
@@ -135,10 +222,9 @@ export async function GET(
   let isLegitimateNestedEmbed = false;
   if (isEmbedParam && signedCtx) {
     const fetchDest = (req.headers.get("sec-fetch-dest") || "").toLowerCase();
-    const incomingRef = req.headers.get("referer") || "";
     let refPath = "";
     try {
-      const refU = new URL(incomingRef);
+      const refU = new URL(incomingReferer);
       if (refU.origin === req.nextUrl.origin) refPath = refU.pathname;
     } catch {}
     const isFromTopView =
@@ -147,7 +233,7 @@ export async function GET(
       refPath.startsWith(`/r/${config.slug}/view`);
     if (!isFromTopView && (!fetchDest || fetchDest === "iframe")) {
       const parentAllowed =
-        isUnlockedParam ||
+        isUnlocked ||
         refPath.startsWith(`/r/${encodeURIComponent(config.slug)}/proxy`) ||
         isPathAllowedByPathLock({
           mode: config.pathLockMode || "strict",
@@ -179,7 +265,7 @@ export async function GET(
 
       // Strictly require same-site origin even when unlocked; never act as an arbitrary open forward proxy
       if (isSafeProxyTargetUrl(candidate.href, baseTargetUrl) && sameSite) {
-        if (!isUnlockedParam && !isLegitimateNestedEmbed) {
+        if (!isUnlocked && !isLegitimateNestedEmbed) {
           const isAllowed = isPathAllowedByPathLock({
             mode: config.pathLockMode || "strict",
             attemptPathOrUrl: candidate.href,
@@ -204,47 +290,86 @@ export async function GET(
                 302,
               );
             }
-            return new NextResponse(
-              buildPathLockBlockedHtml(candidate.href, config.pathLockMessage),
+            const blkRes = new NextResponse(
+              buildPathLockBlockedHtml(candidate.href, config.pathLockMessage, viewerOrigin),
               {
                 status: 403,
                 headers: {
                   "Content-Type": "text/html; charset=utf-8",
-                  "X-Frame-Options": "SAMEORIGIN",
-                  "Content-Security-Policy": "frame-ancestors 'self'",
+                  "Content-Security-Policy": frameCsp,
                   "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
                 },
               },
             );
+            for (const ec of extraSetCookies) {
+              if (ec) blkRes.headers.append("Set-Cookie", ec);
+            }
+            return blkRes;
           }
         }
         fetchTargetUrl = candidate.href;
         hasSubpageOverride = true;
         subpageAllowedHosts = allowedHosts;
+      } else {
+        // Reject cross-origin/unsafe ?url= explicitly instead of silently serving baseTargetUrl
+        return new NextResponse(
+          buildPathLockBlockedHtml(requestedUrlParam, config.pathLockMessage, viewerOrigin),
+          {
+            status: 403,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Content-Security-Policy": frameCsp,
+              "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            },
+          },
+        );
       }
-    } catch {}
+    } catch {
+      return new NextResponse(
+        buildPathLockBlockedHtml(requestedUrlParam, config.pathLockMessage, viewerOrigin),
+        {
+          status: 403,
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Content-Security-Policy": frameCsp,
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+          },
+        },
+      );
+    }
   }
 
   const mergedCookie = getMergedUpstreamCookies(incomingCookieHeader);
   const cookieFp = hashCookieFingerprint(mergedCookie);
-  const prefetchKey = `${config.slug.toLowerCase()}|${fetchTargetUrl}|${isUnlockedParam ? "1" : "0"}|${isLegitimateNestedEmbed ? "e1" : "e0"}|${fallbackResolution.enabled ? `fb:${fallbackResolution.fallbackPath || "/"}` : "blk"}|${cookieFp}`;
+  const prefetchKey = buildPathLockPrefetchKey({
+    slug: config.slug,
+    fetchTargetUrl,
+    isUnlocked,
+    isNestedEmbed: isLegitimateNestedEmbed,
+    fallbackEnabled: fallbackResolution.enabled,
+    fallbackPath: fallbackResolution.fallbackPath,
+    cookieFp,
+    viewerOrigin,
+  });
 
-  // 1. Instant one-shot hit from hover/pointerdown prefetch cache (skip on explicit hard reload)
+  // 4. Instant one-shot hit from SSR warmup or hover/pointerdown prefetch cache (skip on explicit reload)
   const isManualReload =
+    req.nextUrl.searchParams.has("_r") ||
+    isRevokingUnlock ||
     (req.headers.get("cache-control") || "").toLowerCase().includes("no-cache") ||
     (req.headers.get("pragma") || "").toLowerCase().includes("no-cache");
 
   if (!isPrefetchParam && !isManualReload) {
     const prefetched = consumePrefetchedHtml(prefetchKey);
     if (prefetched) {
-      return buildHtmlResponseFromEntry(prefetched);
+      return buildHtmlResponseFromEntry(prefetched, frameCsp, extraSetCookies);
     }
     const inFlight = htmlPrefetchInFlight.get(prefetchKey);
     if (inFlight) {
       const awaited = await inFlight.catch(() => null);
       if (awaited) {
         htmlPrefetchCache.delete(prefetchKey);
-        return buildHtmlResponseFromEntry(awaited);
+        return buildHtmlResponseFromEntry(awaited, frameCsp, extraSetCookies);
       }
     }
   } else if (isPrefetchParam) {
@@ -303,8 +428,9 @@ export async function GET(
       allSetCookies,
       config.slug,
       req.nextUrl,
-      req.headers.get("x-forwarded-proto"),
+      forwardedProto,
     );
+    const initialClientCookies = extractClientVisibleCookies(allSetCookies, incomingCookieHeader);
 
     const contentType = upstreamRes.headers.get("content-type") || "";
     const effectiveTarget = new URL(finalUrl || fetchTargetUrl);
@@ -319,7 +445,7 @@ export async function GET(
     rememberAllowedHostsForSlug(config.slug, allowedHosts);
 
     // Post-redirect server-side PathLock enforcement on subpage navigations
-    if (hasSubpageOverride && !isUnlockedParam && !isLegitimateNestedEmbed) {
+    if (hasSubpageOverride && !isUnlocked && !isLegitimateNestedEmbed) {
       const postRedirectAllowed = isPathAllowedByPathLock({
         mode: config.pathLockMode || "strict",
         attemptPathOrUrl: effectiveTarget.href,
@@ -346,21 +472,21 @@ export async function GET(
             ),
           };
         }
-        return {
-          kind: "raw",
-          response: new NextResponse(
-            buildPathLockBlockedHtml(effectiveTarget.href, config.pathLockMessage),
-            {
-              status: 403,
-              headers: {
-                "Content-Type": "text/html; charset=utf-8",
-                "X-Frame-Options": "SAMEORIGIN",
-                "Content-Security-Policy": "frame-ancestors 'self'",
-                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-              },
+        const blockedRes = new NextResponse(
+          buildPathLockBlockedHtml(effectiveTarget.href, config.pathLockMessage, viewerOrigin),
+          {
+            status: 403,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Content-Security-Policy": frameCsp,
+              "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
             },
-          ),
-        };
+          },
+        );
+        for (const ec of extraSetCookies) {
+          if (ec) blockedRes.headers.append("Set-Cookie", ec);
+        }
+        return { kind: "raw", response: blockedRes };
       }
     }
 
@@ -369,9 +495,14 @@ export async function GET(
         slug: config.slug,
         targetUrl: baseTargetUrl,
         hosts: allowedHosts,
+        pathLockMode: config.pathLockMode || "strict",
+        pathLockPrefix: config.pathLockPrefix || "",
+        hasGatePassword: Boolean(config.hasGatePassword),
       },
       req.nextUrl,
-      req.headers.get("x-forwarded-proto"),
+      forwardedProto,
+      30 * 60 * 1000,
+      isCrossSiteViewer,
     );
 
     if (contentType.toLowerCase().includes("text/css")) {
@@ -391,6 +522,9 @@ export async function GET(
       for (const sc of clientSetCookies) {
         cssRes.headers.append("Set-Cookie", sc);
       }
+      for (const ec of extraSetCookies) {
+        if (ec) cssRes.headers.append("Set-Cookie", ec);
+      }
       return { kind: "raw", response: cssRes };
     }
 
@@ -407,6 +541,9 @@ export async function GET(
       for (const sc of clientSetCookies) {
         binRes.headers.append("Set-Cookie", sc);
       }
+      for (const ec of extraSetCookies) {
+        if (ec) binRes.headers.append("Set-Cookie", ec);
+      }
       return { kind: "raw", response: binRes };
     }
 
@@ -418,13 +555,12 @@ export async function GET(
     );
     if (restriction.restricted) {
       const fbRes = new NextResponse(
-        buildRestrictedFallbackHtml(restriction, effectiveTarget.href),
+        buildRestrictedFallbackHtml(restriction, effectiveTarget.href, viewerOrigin),
         {
           status: 200,
           headers: {
             "Content-Type": "text/html; charset=utf-8",
-            "X-Frame-Options": "SAMEORIGIN",
-            "Content-Security-Policy": "frame-ancestors 'self'",
+            "Content-Security-Policy": frameCsp,
             "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
           },
         },
@@ -432,6 +568,9 @@ export async function GET(
       if (contextCookie) fbRes.headers.append("Set-Cookie", contextCookie);
       for (const sc of clientSetCookies) {
         fbRes.headers.append("Set-Cookie", sc);
+      }
+      for (const ec of extraSetCookies) {
+        if (ec) fbRes.headers.append("Set-Cookie", ec);
       }
       return { kind: "raw", response: fbRes };
     }
@@ -457,9 +596,11 @@ export async function GET(
       action: fallbackResolution.enabled ? "fallback" : "block",
       fallbackUrl: fallbackResolution.fallbackUrl,
       fallbackPath: fallbackResolution.fallbackPath,
-      initialUnlocked: isUnlockedParam,
+      initialUnlocked: isUnlocked,
       hasExistingImportMap,
       isNestedEmbed: isLegitimateNestedEmbed,
+      viewerOrigin,
+      initialClientCookies,
     });
 
     // Use a replacer callback so `$'` / `$&` in target URLs or scripts never trigger String.replace substitutions
@@ -506,7 +647,7 @@ export async function GET(
     if (result.kind === "raw") {
       return result.response;
     }
-    return buildHtmlResponseFromEntry(result.entry);
+    return buildHtmlResponseFromEntry(result.entry, frameCsp, extraSetCookies);
   } catch (err) {
     console.error("[PathLock Proxy Error]:", err);
     return new NextResponse(
@@ -520,13 +661,13 @@ export async function GET(
             "Impossible de charger la page distante via le proxy PathLock pour le moment.",
         },
         baseTargetUrl,
+        viewerOrigin,
       ),
       {
         status: 200,
         headers: {
           "Content-Type": "text/html; charset=utf-8",
-          "X-Frame-Options": "SAMEORIGIN",
-          "Content-Security-Policy": "frame-ancestors 'self'",
+          "Content-Security-Policy": frameCsp,
           "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
         },
       },

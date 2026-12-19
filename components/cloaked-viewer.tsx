@@ -23,10 +23,14 @@ import {
 } from "lucide-react";
 import {
   getPathLockNavigableRoutes,
+  getPathLockSandboxOrigin,
   isPathAllowedByPathLock,
   resolveSafePathLockFallbackUrl,
 } from "@/lib/pathlock-routes";
-import { verifyPathLockUnlockPassword } from "@/app/r/[slug]/view/actions";
+import {
+  revokePathLockUnlockCookie,
+  verifyPathLockUnlockPassword,
+} from "@/app/r/[slug]/view/actions";
 import { useI18n } from "@/components/providers/i18n-provider";
 
 export interface CloakedViewerLink {
@@ -53,6 +57,10 @@ export interface CloakedViewerProps {
   initialBlocked?: boolean;
   initialHeaderCollapsed?: boolean;
   hideRestorePill?: boolean;
+  proxyOrigin?: string;
+  gateToken?: string;
+  initialUnlocked?: boolean;
+  initialUnlockToken?: string;
 }
 
 export function CloakedViewer({
@@ -60,12 +68,17 @@ export function CloakedViewer({
   initialBlocked = false,
   initialHeaderCollapsed = false,
   hideRestorePill = false,
+  proxyOrigin,
+  gateToken,
+  initialUnlocked = false,
+  initialUnlockToken,
 }: CloakedViewerProps) {
   const { tr } = useI18n();
   const [isHeaderCollapsed, setIsHeaderCollapsed] = useState(initialHeaderCollapsed);
   const [isReloading, setIsReloading] = useState(false);
   const [isBlocked, setIsBlocked] = useState(initialBlocked);
-  const [isDevUnlocked, setIsDevUnlocked] = useState(false);
+  const [isDevUnlocked, setIsDevUnlocked] = useState(Boolean(initialUnlocked));
+  const [unlockToken, setUnlockToken] = useState<string>(initialUnlockToken || "");
   const [unlockPasswordInput, setUnlockPasswordInput] = useState("");
   const [showUnlockPassword, setShowUnlockPassword] = useState(false);
   const [unlockError, setUnlockError] = useState("");
@@ -83,13 +96,18 @@ export function CloakedViewer({
   }, [link.metaTitle]);
 
   const effectivePathnameRef = useRef<string | null>(null);
+  const effectiveUrlRef = useRef<string>(link.targetUrl);
+
+  const resolvedProxyOrigin = useMemo(() => {
+    if (proxyOrigin) return proxyOrigin;
+    if (typeof window !== "undefined") {
+      return getPathLockSandboxOrigin(window.location.origin) || window.location.origin;
+    }
+    return "";
+  }, [proxyOrigin]);
 
   useEffect(() => {
     if (typeof window !== "undefined") {
-      const saved = sessionStorage.getItem(`pathlock_unlocked_${link.slug}`);
-      if (saved === "true") {
-        queueMicrotask(() => setIsDevUnlocked(true));
-      }
       try {
         const bc = new BroadcastChannel("lshorter_realtime");
         bc.postMessage({ type: "click", slug: link.slug });
@@ -208,12 +226,38 @@ export function CloakedViewer({
     };
   }, []);
 
+  const buildProxyUrl = useCallback(
+    (opts?: {
+      targetUrl?: string;
+      isFallback?: boolean;
+      reloadBust?: boolean;
+      revokeUnlock?: boolean;
+      overrideUnlockToken?: string;
+    }) => {
+      const base = `${resolvedProxyOrigin}/r/${encodeURIComponent(link.slug)}/proxy`;
+      const sp = new URLSearchParams();
+      if (opts?.targetUrl) sp.set("url", opts.targetUrl);
+      if (opts?.isFallback) sp.set("fb", "1");
+      if (gateToken) sp.set("pl_gate", gateToken);
+      if (opts?.revokeUnlock) {
+        sp.set("revoke_unlock", "1");
+      } else {
+        const tok = opts?.overrideUnlockToken ?? (isDevUnlocked ? unlockToken : "");
+        if (tok) sp.set("pl_unlock", tok);
+      }
+      if (opts?.reloadBust) sp.set("_r", String(Date.now()));
+      const qs = sp.toString();
+      return qs ? `${base}?${qs}` : base;
+    },
+    [resolvedProxyOrigin, link.slug, gateToken, isDevUnlocked, unlockToken],
+  );
+
   const handleNavigateToRoute = useCallback(
     (destinationUrl: string, isFallbackRedirect = false) => {
       setIsBlocked(false);
       setIsReloading(true);
       const nextSrc = isPathLocked
-        ? `/r/${encodeURIComponent(link.slug)}/proxy?url=${encodeURIComponent(destinationUrl)}${isFallbackRedirect ? "&fb=1" : ""}${isDevUnlocked ? "&unlocked=1" : ""}`
+        ? buildProxyUrl({ targetUrl: destinationUrl, isFallback: isFallbackRedirect })
         : destinationUrl;
       if (iframeRef.current) {
         iframeRef.current.src = nextSrc;
@@ -221,7 +265,7 @@ export function CloakedViewer({
         setIframeKey((prev) => prev + 1);
       }
     },
-    [isPathLocked, link.slug, isDevUnlocked],
+    [isPathLocked, buildProxyUrl],
   );
 
   const validateAndEnforce = useCallback(
@@ -277,18 +321,32 @@ export function CloakedViewer({
     ],
   );
 
-  // Monitor iframe navigation via postMessage from PathLock proxy interceptor
+  // Monitor iframe navigation via postMessage from PathLock proxy interceptor (strict origin & source check)
   useEffect(() => {
     if (!isPathLocked) return;
 
     const handleMessage = (e: MessageEvent) => {
       if (!e.data || typeof e.data !== "object") return;
+      const expectedOrigin =
+        resolvedProxyOrigin || (typeof window !== "undefined" ? window.location.origin : "");
+      if (expectedOrigin && e.origin !== expectedOrigin) return;
+      const mainIframeWin = iframeRef.current?.contentWindow;
+      if (mainIframeWin && e.source !== mainIframeWin && !e.data.fromNestedEmbed) {
+        return;
+      }
+
       if (e.data.type === "PATHLOCK_LOADING") {
         setIsReloading(Boolean(e.data.loading));
         return;
       }
       if (e.data.type === "PATHLOCK_READY") {
         setIsReloading(false);
+        if (typeof e.data.effectiveUrl === "string" && e.data.effectiveUrl) {
+          effectiveUrlRef.current = e.data.effectiveUrl;
+        }
+        if (typeof e.data.effectivePath === "string") {
+          effectivePathnameRef.current = e.data.effectivePath;
+        }
         return;
       }
       if (e.data.type === "PATHLOCK_UPSTREAM_RESTRICTED") {
@@ -314,14 +372,17 @@ export function CloakedViewer({
         return;
       }
       if (e.data.type === "PATHLOCK_NAVIGATE") {
+        if (typeof e.data.effectiveUrl === "string" && e.data.effectiveUrl) {
+          effectiveUrlRef.current = e.data.effectiveUrl;
+        }
+        if (typeof e.data.effectivePath === "string") {
+          effectivePathnameRef.current = e.data.effectivePath;
+        }
         if (isDevUnlocked) return;
         if (e.data.blocked) {
           setIsReloading(false);
           setIsBlocked(true);
           return;
-        }
-        if (typeof e.data.effectivePath === "string") {
-          effectivePathnameRef.current = e.data.effectivePath;
         }
         const attempted = String(e.data.url || "");
         validateAndEnforce(attempted);
@@ -333,21 +394,27 @@ export function CloakedViewer({
   }, [
     isPathLocked,
     isDevUnlocked,
+    resolvedProxyOrigin,
     validateAndEnforce,
     fallbackResolution,
     showFallbackNotice,
     handleNavigateToRoute,
   ]);
 
-  // Synchronize unlock state with the proxied iframe
+  // Synchronize signed unlock state with the proxied iframe using explicit targetOrigin
   useEffect(() => {
     try {
+      const targetOrigin =
+        resolvedProxyOrigin || (typeof window !== "undefined" ? window.location.origin : "");
+      if (!targetOrigin) return;
       iframeRef.current?.contentWindow?.postMessage(
-        { type: isDevUnlocked ? "PATHLOCK_UNLOCK" : "PATHLOCK_LOCK" },
-        "*",
+        isDevUnlocked && unlockToken
+          ? { type: "PATHLOCK_UNLOCK", unlockToken }
+          : { type: "PATHLOCK_LOCK" },
+        targetOrigin,
       );
     } catch {}
-  }, [isDevUnlocked]);
+  }, [isDevUnlocked, unlockToken, resolvedProxyOrigin]);
 
   const handleIframeLoad = () => {
     setIsReloading(false);
@@ -373,15 +440,18 @@ export function CloakedViewer({
 
   const handleReload = () => {
     setIsReloading(true);
-    try {
-      const win = iframeRef.current?.contentWindow;
-      if (win && win.location) {
-        win.location.reload();
-        return;
+    if (isPathLocked) {
+      const targetToReload = effectiveUrlRef.current || link.targetUrl;
+      const reloadUrl = buildProxyUrl({ targetUrl: targetToReload, reloadBust: true });
+      if (iframeRef.current) {
+        iframeRef.current.src = reloadUrl;
+      } else {
+        setIframeKey((prev) => prev + 1);
       }
-    } catch {}
+      return;
+    }
     if (iframeRef.current) {
-      iframeRef.current.src = iframeSrc;
+      iframeRef.current.src = link.targetUrl;
     } else {
       setIframeKey((prev) => prev + 1);
     }
@@ -390,8 +460,9 @@ export function CloakedViewer({
   const handleRestore = () => {
     setIsBlocked(false);
     setIsReloading(true);
+    effectiveUrlRef.current = link.targetUrl;
     if (iframeRef.current) {
-      iframeRef.current.src = iframeSrc;
+      iframeRef.current.src = isPathLocked ? buildProxyUrl() : link.targetUrl;
     } else {
       setIframeKey((prev) => prev + 1);
     }
@@ -406,10 +477,8 @@ export function CloakedViewer({
     }
     try {
       const res = await verifyPathLockUnlockPassword(link.slug, candidate);
-      if (res.success) {
-        if (typeof window !== "undefined") {
-          sessionStorage.setItem(`pathlock_unlocked_${link.slug}`, "true");
-        }
+      if (res.success && res.unlockToken) {
+        setUnlockToken(res.unlockToken);
         setIsDevUnlocked(true);
         setIsBlocked(false);
         setShowFallbackUnlockModal(false);
@@ -423,9 +492,17 @@ export function CloakedViewer({
     }
   };
 
-  const iframeSrc = isPathLocked
-    ? `/r/${encodeURIComponent(link.slug)}/proxy${isDevUnlocked ? "?unlocked=1" : ""}`
-    : link.targetUrl;
+  const initialIframeSrc = useMemo(
+    () =>
+      isPathLocked
+        ? buildProxyUrl({
+            overrideUnlockToken: initialUnlocked ? initialUnlockToken || "" : "",
+          })
+        : link.targetUrl,
+    // Intentionally stable across unlock/lock toggles so React never clobbers explicit iframeRef.current.src navigations (e.g. revoke_unlock=1 or handleReload)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [isPathLocked, link.slug, link.targetUrl, resolvedProxyOrigin, gateToken, iframeKey],
+  );
 
   return (
     <div className="relative w-screen h-screen bg-[#0B0C0E] overflow-hidden font-sans select-none text-[#F5F6F8]">
@@ -482,12 +559,19 @@ export function CloakedViewer({
             <button
               type="button"
               onClick={() => {
-                if (typeof window !== "undefined") {
-                  sessionStorage.removeItem(`pathlock_unlocked_${link.slug}`);
-                }
+                void revokePathLockUnlockCookie(link.slug);
                 setIsDevUnlocked(false);
+                setUnlockToken("");
                 setIsBlocked(false);
-                setIframeKey((prev) => prev + 1);
+                effectiveUrlRef.current = link.targetUrl;
+                if (isPathLocked && iframeRef.current) {
+                  iframeRef.current.src = buildProxyUrl({
+                    revokeUnlock: true,
+                    reloadBust: true,
+                  });
+                } else {
+                  setIframeKey((prev) => prev + 1);
+                }
               }}
               className="h-9 sm:h-10 px-2.5 sm:px-3.5 inline-flex items-center gap-1.5 rounded-[10px] bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-300 text-xs font-semibold transition-colors cursor-pointer"
               title={tr("Re-lock perimeter", "Re-verrouiller le tunnel")}
@@ -648,7 +732,7 @@ export function CloakedViewer({
         <iframe
           key={iframeKey}
           ref={iframeRef}
-          src={iframeSrc}
+          src={initialIframeSrc}
           title={title}
           onLoad={handleIframeLoad}
           className="w-full h-full border-none block bg-transparent"
