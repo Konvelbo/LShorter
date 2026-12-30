@@ -41,6 +41,25 @@ export async function GET(
       return res;
     }
 
+    // Immediately return HTTP 410 Gone for non-alphanumeric crawler artifacts (e.g. React 19 streaming markers `/&`, `/$`)
+    const decodedSlugCheck = (() => {
+      try {
+        return decodeURIComponent(slug).trim();
+      } catch {
+        return slug.trim();
+      }
+    })();
+    if (!decodedSlugCheck || !/[a-z0-9]/i.test(decodedSlugCheck)) {
+      return new Response("Gone", {
+        status: 410,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "public, max-age=3600, s-maxage=86400",
+          "X-Robots-Tag": "noindex, nofollow",
+        },
+      });
+    }
+
     const url = new URL(req.url);
     const userAgent = req.headers.get("user-agent") || "";
     const isCrawler = isSocialCrawler(userAgent);

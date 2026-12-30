@@ -63,6 +63,8 @@ export default function robots(): MetadataRoute.Robots {
         ],
         allow: [
           "/",
+          "/sitemap.xml",
+          "/sitemap_index.xml",
           "/pricing",
           "/docs",
           "/docs/",
@@ -87,6 +89,8 @@ export default function robots(): MetadataRoute.Robots {
         userAgent: "*",
         allow: [
           "/",
+          "/sitemap.xml",
+          "/sitemap_index.xml",
           "/pricing",
           "/docs",
           "/docs/",

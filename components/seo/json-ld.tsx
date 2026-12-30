@@ -55,14 +55,6 @@ export function RootStructuredData() {
     url: baseUrl,
     keywords:
       "lshorter, Lshorter, lsho, Lsho, lsho.cc, lsho cc, lshorter saas, lshorter url shortener, lshorter link shortener, link shorter, link shortener, path lock, pathlock, password protected link, secure URL shortener, edge routing, dynamic QR code",
-    potentialAction: {
-      "@type": "SearchAction",
-      target: {
-        "@type": "EntryPoint",
-        urlTemplate: `${baseUrl}/docs?q={search_term_string}`,
-      },
-      "query-input": "required name=search_term_string",
-    },
   };
 
   const siteNavigationSchema = {

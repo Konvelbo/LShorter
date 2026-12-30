@@ -3,11 +3,17 @@ import { getAllDocFeatures } from "@/lib/docs-data";
 import { COMPETITOR_COMPARISONS } from "@/lib/alternatives-data";
 import { getSiteUrl } from "@/lib/site-url";
 
-export const dynamic = "force-dynamic";
+export const revalidate = 3600;
+
+const SITEMAP_HEADERS = {
+  "Content-Type": "application/xml; charset=utf-8",
+  "Cache-Control": "public, max-age=3600, s-maxage=86400, stale-while-revalidate=43200",
+  "X-Robots-Tag": "noindex, follow",
+};
 
 export async function GET() {
   const baseUrl = getSiteUrl();
-  const today = new Date().toISOString().split("T")[0]; // YYYY-MM-DD format (Google Sitemaps standard)
+  const today = new Date().toISOString().split("T")[0]; // YYYY-MM-DD (Google Sitemaps 0.9 standard)
 
   const staticPages = [
     { url: `${baseUrl}/`, lastmod: today, changefreq: "daily", priority: "1.0" },
@@ -37,7 +43,6 @@ export async function GET() {
   const allPages = [...staticPages, ...comparisonPages, ...docPages];
 
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<?xml-stylesheet type="text/xsl" href="${baseUrl}/sitemap.xsl"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
 ${allPages
   .map(
@@ -53,9 +58,13 @@ ${allPages
 
   return new NextResponse(xml, {
     status: 200,
-    headers: {
-      "Content-Type": "application/xml; charset=utf-8",
-      "Cache-Control": "public, max-age=3600, s-maxage=86400, stale-while-revalidate=43200",
-    },
+    headers: SITEMAP_HEADERS,
+  });
+}
+
+export async function HEAD() {
+  return new NextResponse(null, {
+    status: 200,
+    headers: SITEMAP_HEADERS,
   });
 }

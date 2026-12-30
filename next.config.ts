@@ -243,7 +243,7 @@ const nextConfig: NextConfig = {
         ],
       },
       {
-        source: "/:file(icon-.*\\.png|default_banner\\.jpg|favicon\\.ico|favicon\\.svg|apple-touch-icon\\.png)",
+        source: "/:file(icon-.*\\.png|default_banner\\.jpg|favicon\\.ico|favicon\\.svg|favicon-.*\\.png|apple-touch-icon\\.png|site\\.webmanifest|sitemap\\.xsl)",
         headers: [
           {
             key: "Access-Control-Allow-Origin",
@@ -252,6 +252,28 @@ const nextConfig: NextConfig = {
           {
             key: "Cache-Control",
             value: "public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400",
+          },
+          {
+            key: "X-Robots-Tag",
+            value: "noindex, nofollow",
+          },
+        ],
+      },
+      {
+        source: "/_next/static/:path*",
+        headers: [
+          {
+            key: "X-Robots-Tag",
+            value: "noindex, nofollow",
+          },
+        ],
+      },
+      {
+        source: "/:path(login|register|onboarding|checkout|reset-password|video-preview|pathlock-preview)(/.*)?",
+        headers: [
+          {
+            key: "X-Robots-Tag",
+            value: "noindex, nofollow",
           },
         ],
       },
@@ -277,22 +299,22 @@ const nextConfig: NextConfig = {
           },
         ],
         destination: "https://lsho.cc/:path*",
-        permanent: true,
+        statusCode: 301,
       },
       {
         source: "/docs/pathlock",
         destination: "/docs/path-lock",
-        permanent: true,
+        statusCode: 301,
       },
       {
         source: "/docs/qr-studio",
         destination: "/docs/dynamic-qr-codes",
-        permanent: true,
+        statusCode: 301,
       },
       {
         source: "/docs/edge-redirection",
         destination: "/docs/geo-routing",
-        permanent: true,
+        statusCode: 301,
       },
     ];
   },
