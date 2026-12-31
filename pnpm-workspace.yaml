@@ -1,4 +1,4 @@
 allowBuilds:
-  esbuild: true
-  bcryptjs: true
-  unrs-resolver: true
+  bcryptjs: set this to true or false
+  esbuild: set this to true or false
+  unrs-resolver: set this to true or false
