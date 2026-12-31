@@ -260,6 +260,15 @@ const nextConfig: NextConfig = {
         ],
       },
       {
+        source: "/:file(sitemap\\.xml|sitemap_index\\.xml)",
+        headers: [
+          {
+            key: "X-Robots-Tag",
+            value: "noindex, follow",
+          },
+        ],
+      },
+      {
         source: "/_next/static/:path*",
         headers: [
           {
